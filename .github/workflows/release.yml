@@ -64,13 +64,13 @@ jobs:
 
       - name: Build release WASM module
         run: |
-          cargo build --target wasm32-unknown-unknown --release \
+          cargo build --target wasm32-unknown-unknown --profile wasm-release \
             -p nimer-cad-codec --no-default-features --features wasm --lib
 
       - name: Package WASM bundle
         run: |
           mkdir -p dist pkg
-          WASM_PATH="target/wasm32-unknown-unknown/release/nimer_cad_codec.wasm"
+          WASM_PATH="target/wasm32-unknown-unknown/wasm-release/nimer_cad_codec.wasm"
           WB_VER=$(awk '/^name = "wasm-bindgen"/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
           if [ -n "$WB_VER" ] && ! command -v wasm-bindgen >/dev/null 2>&1; then
             URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz"
@@ -82,7 +82,7 @@ jobs:
             fi
           fi
           if command -v wasm-bindgen >/dev/null 2>&1; then
-            wasm-bindgen --target web --out-dir pkg "$WASM_PATH"
+            wasm-bindgen --target web --remove-name-section --out-dir pkg "$WASM_PATH"
           else
             cp "$WASM_PATH" pkg/nimer_cad_codec.wasm
           fi
