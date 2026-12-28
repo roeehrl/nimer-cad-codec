@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/acadrust-core",
+    "crates/nimer-cad-codec",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/roeehrl/nimer-cad-codec"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

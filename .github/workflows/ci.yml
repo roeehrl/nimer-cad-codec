@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, Synthetic Tests & WASM Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Swatinem/rust-cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify zero committed .dwg/.dxf fixtures (100% synthetic tests rule)
+        run: |
+          if git ls-files '*.dwg' '*.dxf' | grep -q .; then
+            echo "ERROR: Binary/drawing fixtures must not be committed; generate test inputs synthetically in Rust."
+            exit 1
+          fi
+
+      - name: Check formatting (nimer-cad-codec)
+        run: cargo fmt -p nimer-cad-codec -- --check
+
+      - name: Run Clippy (nimer-cad-codec)
+        run: cargo clippy -p nimer-cad-codec --all-targets -- -D warnings
+
+      - name: Run workspace unit & synthetic round-trip tests
+        run: cargo test --workspace
+
+      - name: Check WebAssembly target (wasm32-unknown-unknown + wasm-bindgen)
+        run: cargo check -p nimer-cad-codec --target wasm32-unknown-unknown --no-default-features --features wasm

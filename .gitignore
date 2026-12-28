@@ -1,0 +1,9 @@
+/target
+/pkg
+**/*.rs.bk
+.DS_Store
+
+# Never commit binary CAD drawings; all test inputs are generated synthetically in memory.
+*.dwg
+*.dxf
+*.bak
