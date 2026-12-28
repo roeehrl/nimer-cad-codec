@@ -595,12 +595,16 @@ fn build_entity_from_canonical(geom: &CanonicalGeometry) -> Result<EntityType> {
             elevation,
             constant_width,
             vertices,
+            normal,
             ..
         } => {
             let mut pl = LwPolyline::new();
             pl.is_closed = *closed;
             pl.elevation = *elevation;
             pl.constant_width = *constant_width;
+            if let Some(n) = normal {
+                pl.normal = Vector3::new(n[0], n[1], n[2]);
+            }
             pl.vertices = vertices
                 .iter()
                 .map(|v| LwVertex {

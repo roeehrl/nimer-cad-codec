@@ -245,6 +245,8 @@ pub enum CanonicalGeometry {
         elevation: f64,
         constant_width: f64,
         vertices: Vec<PolylineVertex>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normal: Option<[f64; 3]>,
     },
     Text {
         value: String,
@@ -635,6 +637,7 @@ fn map_entity_geometry(entity: &EntityType, bbox: Option<[[f64; 3]; 2]>) -> Cano
                     end_width: vx.end_width,
                 })
                 .collect(),
+            normal: Some(v3(p.normal)),
         },
         EntityType::Polyline2D(p) => CanonicalGeometry::Polyline {
             closed: p.is_closed(),
@@ -653,6 +656,7 @@ fn map_entity_geometry(entity: &EntityType, bbox: Option<[[f64; 3]; 2]>) -> Cano
                     end_width: vx.end_width,
                 })
                 .collect(),
+            normal: Some(v3(p.normal)),
         },
         EntityType::Polyline3D(p) => CanonicalGeometry::Polyline {
             closed: p.flags.closed,
@@ -671,6 +675,7 @@ fn map_entity_geometry(entity: &EntityType, bbox: Option<[[f64; 3]; 2]>) -> Cano
                     end_width: 0.0,
                 })
                 .collect(),
+            normal: None,
         },
         EntityType::Polyline(p) => CanonicalGeometry::Polyline {
             closed: p.is_closed(),
@@ -689,6 +694,7 @@ fn map_entity_geometry(entity: &EntityType, bbox: Option<[[f64; 3]; 2]>) -> Cano
                     end_width: 0.0,
                 })
                 .collect(),
+            normal: None,
         },
         EntityType::Text(t) => CanonicalGeometry::Text {
             value: t.value.clone(),
