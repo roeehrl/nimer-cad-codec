@@ -20,7 +20,7 @@ parallel = ["acadrust-core/parallel"]
 wasm = ["dep:wasm-bindgen"]
 
 [dependencies]
-acadrust-core = { path = "../acadrust-core", default-features = false, features = ["serde"] }
+acadrust-core = { path = "../acadrust-core", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 thiserror = "2"
