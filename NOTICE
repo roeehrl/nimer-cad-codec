@@ -1,0 +1,15 @@
+nimer-cad-codec
+Copyright 2026 The Nimer Project Contributors
+
+This project is an independent open-source software implementation licensed under
+the Mozilla Public License Version 2.0 (MPL-2.0; see LICENSE).
+
+This project is not affiliated with, sponsored by, or endorsed by any third-party
+CAD or BIM software vendor. All product names, file format names, and registered
+trademarks referenced in technical specifications belong to their respective owners.
+
+This repository includes code adapted from:
+  - acadrust (MPL-2.0)
+  - ACadSharp (MIT, Copyright (c) 2021 Albert Domenech)
+
+See THIRD_PARTY_NOTICES.md for preserved upstream copyright and license notices.
