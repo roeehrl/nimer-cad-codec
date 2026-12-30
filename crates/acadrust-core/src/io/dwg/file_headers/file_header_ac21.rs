@@ -319,11 +319,10 @@ fn encode_data_page(data: &[u8], encoding: u64, skip_lz77: bool) -> EncodedDataP
         };
     }
 
-    let compressed = compress_ac21(data);
-    let page_data = if skip_lz77 || compressed.len() >= data.len() {
-        data
-    } else {
-        compressed.as_slice()
+    let compressed = crate::io::dwg::compressor_ac21::try_compress_ac21(data).ok();
+    let page_data = match compressed.as_deref() {
+        Some(c) if !skip_lz77 && c.len() < data.len() => c,
+        _ => data,
     };
     EncodedDataPage {
         bytes: rs_encode_data_page_interleaved(page_data, encoding),

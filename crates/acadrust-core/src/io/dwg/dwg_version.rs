@@ -19,7 +19,9 @@ use crate::types::DxfVersion;
 /// - AC15: Optimized thickness/extrusion encoding (R2000)
 /// - AC18: True color RGB, transparency support (R2004)
 /// - AC21: Unicode text encoding (R2007) — RS-encoded pages, LZ77 AC21 compression, CRC-64
-/// - AC24: Compact object type encoding (R2010+)
+/// - AC24: Compact object type encoding (R2010)
+/// - AC27: R2013 format
+/// - AC32: R2018+ format
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DwgVersion {
@@ -33,8 +35,12 @@ pub enum DwgVersion {
     AC18,
     /// R2007 — Unicode text, RS-encoded pages, LZ77 AC21 compression, CRC-64
     AC21,
-    /// R2010/R2013/R2018 — compact object type encoding
+    /// R2010 — compact object type encoding
     AC24,
+    /// R2013 (AC1027)
+    AC27,
+    /// R2018+ (AC1032)
+    AC32,
 }
 
 impl DwgVersion {
@@ -48,7 +54,9 @@ impl DwgVersion {
             DxfVersion::AC1015 => Ok(DwgVersion::AC15),
             DxfVersion::AC1018 => Ok(DwgVersion::AC18),
             DxfVersion::AC1021 => Ok(DwgVersion::AC21),
-            DxfVersion::AC1024 | DxfVersion::AC1027 | DxfVersion::AC1032 => Ok(DwgVersion::AC24),
+            DxfVersion::AC1024 => Ok(DwgVersion::AC24),
+            DxfVersion::AC1027 => Ok(DwgVersion::AC27),
+            DxfVersion::AC1032 => Ok(DwgVersion::AC32),
             DxfVersion::Unknown => Err(DxfError::UnsupportedVersion("Unknown".to_string())),
         }
     }
@@ -60,7 +68,14 @@ impl DwgVersion {
 
     /// Whether this version uses the AC18 page-based file format (R2004+).
     pub fn uses_page_format(&self) -> bool {
-        matches!(self, DwgVersion::AC18 | DwgVersion::AC21 | DwgVersion::AC24)
+        matches!(
+            self,
+            DwgVersion::AC18
+                | DwgVersion::AC21
+                | DwgVersion::AC24
+                | DwgVersion::AC27
+                | DwgVersion::AC32
+        )
     }
 
     /// Whether this version supports true color (R2004+).
@@ -130,14 +145,14 @@ impl DwgVersion {
         *self >= DwgVersion::AC24
     }
 
-    /// R2013 and later — approximated as AC24 with DxfVersion check
+    /// R2013 and later (AC1027+)
     pub fn r2013_plus(&self, dxf: DxfVersion) -> bool {
-        dxf >= DxfVersion::AC1027
+        *self >= DwgVersion::AC27 || dxf >= DxfVersion::AC1027
     }
 
-    /// R2018 and later — approximated as AC24 with DxfVersion check
+    /// R2018 and later (AC1032+)
     pub fn r2018_plus(&self, dxf: DxfVersion) -> bool {
-        dxf >= DxfVersion::AC1032
+        *self >= DwgVersion::AC32 || dxf >= DxfVersion::AC1032
     }
 
     /// Whether the Classes/Header sections contain an extra 4-byte RL field
@@ -164,9 +179,9 @@ impl DwgVersion {
             "AC1015" | "AD1015" => Some(DwgVersion::AC15),
             "AC1018" | "AD1018" => Some(DwgVersion::AC18),
             "AC1021" | "AD1021" => Some(DwgVersion::AC21),
-            "AC1024" | "AC1027" | "AC1032" | "AD1024" | "AD1027" | "AD1032" => {
-                Some(DwgVersion::AC24)
-            }
+            "AC1024" | "AD1024" => Some(DwgVersion::AC24),
+            "AC1027" | "AD1027" => Some(DwgVersion::AC27),
+            "AC1032" | "AD1032" => Some(DwgVersion::AC32),
             _ => None,
         }
     }
@@ -180,6 +195,8 @@ impl DwgVersion {
             DwgVersion::AC18 => "AC1018",
             DwgVersion::AC21 => "AC1021",
             DwgVersion::AC24 => "AC1024",
+            DwgVersion::AC27 => "AC1027",
+            DwgVersion::AC32 => "AC1032",
         }
     }
 }
@@ -220,11 +237,11 @@ mod tests {
         );
         assert_eq!(
             DwgVersion::from_dxf_version(DxfVersion::AC1027).unwrap(),
-            DwgVersion::AC24
+            DwgVersion::AC27
         );
         assert_eq!(
             DwgVersion::from_dxf_version(DxfVersion::AC1032).unwrap(),
-            DwgVersion::AC24
+            DwgVersion::AC32
         );
         DwgVersion::from_dxf_version(DxfVersion::Unknown).unwrap_err();
     }
@@ -252,7 +269,15 @@ mod tests {
         assert!(!DwgVersion::AC18.r2007_plus());
 
         assert!(DwgVersion::AC24.r2010_plus());
+        assert!(DwgVersion::AC27.r2010_plus());
+        assert!(DwgVersion::AC32.r2010_plus());
         assert!(!DwgVersion::AC21.r2010_plus());
+
+        assert!(!DwgVersion::AC24.r2013_plus(DxfVersion::AC1024));
+        assert!(DwgVersion::AC27.r2013_plus(DxfVersion::AC1024));
+        assert!(DwgVersion::AC32.r2013_plus(DxfVersion::AC1024));
+        assert!(!DwgVersion::AC27.r2018_plus(DxfVersion::AC1027));
+        assert!(DwgVersion::AC32.r2018_plus(DxfVersion::AC1027));
     }
 
     #[test]
@@ -265,12 +290,34 @@ mod tests {
             DwgVersion::from_version_string("AD1009"),
             Some(DwgVersion::AC9)
         );
+        assert_eq!(
+            DwgVersion::from_version_string("AC1027"),
+            Some(DwgVersion::AC27)
+        );
+        assert_eq!(
+            DwgVersion::from_version_string("AD1027"),
+            Some(DwgVersion::AC27)
+        );
+        assert_eq!(
+            DwgVersion::from_version_string("AC1032"),
+            Some(DwgVersion::AC32)
+        );
+        assert_eq!(
+            DwgVersion::from_version_string("AD1032"),
+            Some(DwgVersion::AC32)
+        );
         assert_eq!(DwgVersion::AC9.to_dxf_version_string(), "AC1009");
+        assert_eq!(DwgVersion::AC27.to_dxf_version_string(), "AC1027");
+        assert_eq!(DwgVersion::AC32.to_dxf_version_string(), "AC1032");
         assert_eq!(DwgVersion::AC9.version_string(DxfVersion::AC1009), "AC1009");
         assert!(!DwgVersion::AC9.uses_page_format());
+        assert!(DwgVersion::AC27.uses_page_format());
+        assert!(DwgVersion::AC32.uses_page_format());
         assert!(!DwgVersion::AC9.supports_true_color());
         assert!(!DwgVersion::AC9.uses_unicode_text());
         assert!(!DwgVersion::AC9.uses_compact_object_type());
+        assert!(DwgVersion::AC27.uses_compact_object_type());
+        assert!(DwgVersion::AC32.uses_compact_object_type());
     }
 
     #[test]
@@ -280,5 +327,7 @@ mod tests {
         assert!(DwgVersion::AC15 < DwgVersion::AC18);
         assert!(DwgVersion::AC18 < DwgVersion::AC21);
         assert!(DwgVersion::AC21 < DwgVersion::AC24);
+        assert!(DwgVersion::AC24 < DwgVersion::AC27);
+        assert!(DwgVersion::AC27 < DwgVersion::AC32);
     }
 }

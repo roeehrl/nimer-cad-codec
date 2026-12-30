@@ -6,22 +6,24 @@
 use crate::types::Vector3;
 
 mod checked;
+mod extract;
 mod lwpolyline;
 mod records;
 pub use checked::{
     CheckedProxyGraphicRecord, CheckedProxyGraphics, ProxyGraphicError, ProxyGraphicErrorReason,
 };
+pub use extract::{ExtractedProxyGraphics, ExtractedProxyText};
 pub use lwpolyline::ProxyLwPolyline;
 pub use records::{
     ProxyGraphicCommand, ProxyLegacyText, ProxyLegacyTextStyle, ProxyStyledUnicodeText,
 };
 
-/// Largest proxy-graphics stream the checked decoder accepts (1 MiB).
-pub const MAX_PROXY_GRAPHICS_BYTES: usize = 1 << 20;
+/// Largest proxy-graphics stream the checked decoder accepts (64 MiB).
+pub const MAX_PROXY_GRAPHICS_BYTES: usize = 64 << 20;
 /// Most records in one checked stream.
-pub const MAX_PROXY_GRAPHICS_RECORDS: usize = 65_536;
+pub const MAX_PROXY_GRAPHICS_RECORDS: usize = 1_000_000;
 /// Deepest nesting of transform pushes (types 29 and 30) in one checked stream.
-pub const MAX_PROXY_TRANSFORM_DEPTH: usize = 16;
+pub const MAX_PROXY_TRANSFORM_DEPTH: usize = 64;
 
 const HEADER_SIZE: usize = 8;
 const RECORD_HEADER_SIZE: usize = 8;

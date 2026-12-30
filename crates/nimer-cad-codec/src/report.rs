@@ -232,11 +232,19 @@ pub fn build_document_report(
             continue;
         }
         if warnings.len() < 100 {
-            warnings.push(ReportWarning {
-                code: "reader_diagnostic".to_string(),
-                message_he: format!("אבחון קריאה: {msg}"),
-                message_en: msg.to_string(),
-            });
+            if msg.starts_with("bit desync:") {
+                warnings.push(ReportWarning {
+                    code: "bit_desync".to_string(),
+                    message_he: format!("אי־סנכרון ביטים בקריאת קובץ DWG: {msg}"),
+                    message_en: msg.to_string(),
+                });
+            } else {
+                warnings.push(ReportWarning {
+                    code: "reader_diagnostic".to_string(),
+                    message_he: format!("אבחון קריאה: {msg}"),
+                    message_en: msg.to_string(),
+                });
+            }
         }
     }
 

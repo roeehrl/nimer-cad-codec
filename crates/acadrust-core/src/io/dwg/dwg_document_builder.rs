@@ -2647,6 +2647,16 @@ impl DwgDocumentBuilder {
                             Some(Self::record_type_name(&class_names, raw_type_code));
                         push_read_diagnostic(&mut chunk.leader_diagnostics, warning);
                     }
+                    let desync_count = reader.bit_desync_count();
+                    if desync_count > 0 {
+                        let first_bit = reader.first_bit_desync_offset().unwrap_or(0);
+                        chunk.output.warnings.push((
+                            handle,
+                            format!(
+                                "bit desync: {desync_count} invalid 0b11 prefix(es) in record handle {handle:#X} (first at bit {first_bit})"
+                            ),
+                        ));
+                    }
                     if let Some(message) = reader
                         .check_error()
                         .err()
@@ -2922,8 +2932,13 @@ impl DwgDocumentBuilder {
                 for (warning_handle, message) in chunk.output.warnings.drain(..) {
                     self.notifications
                         .notify(NotificationType::Warning, message.clone());
+                    let code = if message.starts_with("bit desync:") {
+                        "bit-desync"
+                    } else {
+                        "mesh-face-budget"
+                    };
                     let mut diagnostic =
-                        ReadDiagnostic::new("mesh-face-budget", ReadStage::RecordStream, message);
+                        ReadDiagnostic::new(code, ReadStage::RecordStream, message);
                     diagnostic.record_handle = Some(warning_handle);
                     diagnostic.section = Some("AcDb:AcDbObjects".to_string());
                     push_read_diagnostic(&mut diagnostics, diagnostic);

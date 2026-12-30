@@ -31,7 +31,8 @@ pub mod wasm;
 pub use acadrust as core;
 pub use canonical::{
     export_canonical_document, CanonicalCodecOutput, CanonicalColor, CanonicalDocumentEnvelope,
-    CanonicalEntity, CanonicalGeometry, CanonicalLayer, CanonicalLayout, PolylineVertex,
+    CanonicalEntity, CanonicalGeometry, CanonicalLayer, CanonicalLayout, CanonicalProxyText,
+    PolylineVertex,
 };
 pub use compact_index::{
     CompactEntityIndex, CompactEntityRecord, CompactMemoryStats, CompactRecordFlags, EntityKindTag,

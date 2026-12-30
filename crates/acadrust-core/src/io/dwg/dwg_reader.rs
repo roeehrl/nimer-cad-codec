@@ -2175,7 +2175,7 @@ impl<R: Read + Seek> DwgReader<R> {
                 self.read_file_metadata(&mut info)?;
                 self.read_file_header_ac21(&mut info)?;
             }
-            DwgVersion::AC18 | DwgVersion::AC24 => {
+            DwgVersion::AC18 | DwgVersion::AC24 | DwgVersion::AC27 | DwgVersion::AC32 => {
                 self.read_file_metadata(&mut info)?;
                 self.read_file_header_ac18(&mut info)?;
             }

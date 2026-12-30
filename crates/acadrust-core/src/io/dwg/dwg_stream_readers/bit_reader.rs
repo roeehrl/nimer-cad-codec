@@ -69,6 +69,10 @@ pub struct DwgBitReader {
     end_bit: i64,
     /// First decoding error; checked before accepting a decoded record.
     error: std::sync::OnceLock<String>,
+    /// Number of invalid `0b11` prefix codes encountered in `BL`/`BD` reads.
+    bit_desync_count: usize,
+    /// Bit offsets (up to 64 recorded) of invalid `0b11` prefixes.
+    bit_desync_offsets: Vec<i64>,
 }
 
 impl DwgBitReader {
@@ -84,6 +88,8 @@ impl DwgBitReader {
         Self {
             end_bit: (data.len() as i64).saturating_mul(8),
             error: std::sync::OnceLock::new(),
+            bit_desync_count: 0,
+            bit_desync_offsets: Vec::new(),
             data,
             position: 0,
             bit_shift: 0,
@@ -173,6 +179,25 @@ impl DwgBitReader {
 
     pub(crate) fn has_error(&self) -> bool {
         self.error.get().is_some()
+    }
+
+    /// Number of invalid `0b11` prefix codes encountered in `read_bit_long`,
+    /// `try_read_bit_long`, or `read_bit_double`.
+    pub fn bit_desync_count(&self) -> usize {
+        self.bit_desync_count
+    }
+
+    /// Exact bit offsets (up to the first 64 occurrences) where invalid `0b11`
+    /// prefix codes were encountered.
+    pub fn bit_desync_offsets(&self) -> &[i64] {
+        &self.bit_desync_offsets
+    }
+
+    fn record_bit_desync(&mut self, bit_offset: i64) {
+        self.bit_desync_count = self.bit_desync_count.saturating_add(1);
+        if self.bit_desync_offsets.len() < 64 {
+            self.bit_desync_offsets.push(bit_offset);
+        }
     }
 
     pub(crate) fn invalidate(&self, message: impl Into<String>) {
@@ -447,6 +472,7 @@ impl DwgBitReader {
 
     /// Read a BitLong (BL type) — variable-length i32.
     pub fn read_bit_long(&mut self) -> i32 {
+        let prefix_bit = self.position_in_bits();
         match self.read_2bits() {
             0 => {
                 // 00: A long (4 bytes) follows, little-endian
@@ -461,22 +487,30 @@ impl DwgBitReader {
                 0
             }
             _ => {
-                // 11: not used
-                0 // graceful fallback
+                // 11: reserved/invalid prefix — record bit-desync diagnostic
+                self.record_bit_desync(prefix_bit);
+                0
             }
         }
     }
 
     /// Read a BitLong without recording an error for a truncated payload.
+    /// Returns `None` on truncation or an invalid `0b11` prefix (which is also
+    /// recorded in `bit_desync_count` / `bit_desync_offsets`).
     pub fn try_read_bit_long(&mut self) -> Option<i32> {
         if self.remaining_bits() < 2 {
             return None;
         }
+        let prefix_bit = self.position_in_bits();
         match self.read_2bits() {
             0 if self.remaining_bits() >= 32 => Some(self.read_raw_long() as i32),
             1 if self.remaining_bits() >= 8 => Some(self.read_byte() as i32),
             2 => Some(0),
-            _ => Some(0),
+            3 => {
+                self.record_bit_desync(prefix_bit);
+                None
+            }
+            _ => None,
         }
     }
 
@@ -493,6 +527,7 @@ impl DwgBitReader {
 
     /// Read a BitDouble (BD type) — variable-length f64.
     pub fn read_bit_double(&mut self) -> f64 {
+        let prefix_bit = self.position_in_bits();
         match self.read_2bits() {
             0 => {
                 // 00: A full IEEE double follows
@@ -507,7 +542,8 @@ impl DwgBitReader {
                 0.0
             }
             _ => {
-                // 11: not used
+                // 11: reserved/invalid prefix — record bit-desync diagnostic
+                self.record_bit_desync(prefix_bit);
                 0.0
             }
         }
@@ -1809,5 +1845,18 @@ mod tests {
         assert!(!reader.read_bit());
         assert_eq!(reader.position_in_bits(), position);
         assert!(reader.read_bytes(2).is_empty());
+    }
+
+    #[test]
+    fn invalid_bit_long_and_bit_double_prefixes_record_desync() {
+        // 0b11_11_11_10 = 0xFE -> BL(0b11), BD(0b11), try_BL(0b11), BL(0b10 -> 0)
+        let mut reader = DwgBitReader::new(vec![0xFE], DwgVersion::AC18, DxfVersion::AC1018);
+        assert_eq!(reader.bit_desync_count(), 0);
+        assert_eq!(reader.read_bit_long(), 0);
+        assert_eq!(reader.read_bit_double(), 0.0);
+        assert_eq!(reader.try_read_bit_long(), None);
+        assert_eq!(reader.read_bit_long(), 0);
+        assert_eq!(reader.bit_desync_count(), 3);
+        assert_eq!(reader.bit_desync_offsets(), &[0, 2, 4]);
     }
 }

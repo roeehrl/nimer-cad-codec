@@ -293,6 +293,37 @@ impl DwgMergedReader {
         Ok(())
     }
 
+    /// Total number of invalid `0b11` BL/BD prefix codes across main, text, and handle streams.
+    pub fn bit_desync_count(&self) -> usize {
+        self.main.bit_desync_count()
+            + self
+                .text
+                .as_ref()
+                .map_or(0, DwgBitReader::bit_desync_count)
+            + self
+                .handle
+                .as_ref()
+                .map_or(0, DwgBitReader::bit_desync_count)
+    }
+
+    /// First recorded bit-desync offset across main, text, and handle streams, if any.
+    pub fn first_bit_desync_offset(&self) -> Option<i64> {
+        self.main
+            .bit_desync_offsets()
+            .first()
+            .copied()
+            .or_else(|| {
+                self.text
+                    .as_ref()
+                    .and_then(|r| r.bit_desync_offsets().first().copied())
+            })
+            .or_else(|| {
+                self.handle
+                    .as_ref()
+                    .and_then(|r| r.bit_desync_offsets().first().copied())
+            })
+    }
+
     pub(crate) fn has_error(&self) -> bool {
         self.main.has_error()
             || self.text.as_ref().is_some_and(DwgBitReader::has_error)

@@ -8,9 +8,12 @@ use std::collections::BTreeMap;
 
 use acadrust::entities::dimension::Dimension;
 use acadrust::entities::hatch::BoundaryEdge;
+use acadrust::entities::proxy_graphics::ProxyGraphics;
 use acadrust::entities::{Entity, EntityType};
+use acadrust::io::dxf::code_page::{encoding_from_code_page, LegacyEncoding};
 use acadrust::objects::ObjectType;
 use acadrust::types::aci_table::aci_to_rgb;
+use acadrust::xdata::XDataValue;
 use acadrust::{CadDocument, Color, Vector2, Vector3};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -114,6 +117,23 @@ pub struct CanonicalEntity {
     pub xdata_apps: Vec<String>,
     pub bbox: Option<[[f64; 3]; 2]>,
     pub geometry: CanonicalGeometry,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_lines: Vec<[[f64; 3]; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_polygons: Vec<Vec<[f64; 3]>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_triangles: Vec<[[f64; 3]; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_texts: Vec<CanonicalProxyText>,
+}
+
+/// Decoded text primitive carried inside a proxy-graphics metafile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalProxyText {
+    pub text: String,
+    pub position: [f64; 3],
+    pub height: f64,
+    pub rotation_rad: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +279,10 @@ pub enum CanonicalGeometry {
         style: String,
         h_align: String,
         v_align: String,
+        #[serde(default = "default_normal")]
+        normal: [f64; 3],
+        #[serde(default)]
+        backward: bool,
     },
     MText {
         value: String,
@@ -269,6 +293,10 @@ pub enum CanonicalGeometry {
         style: String,
         attachment_point: String,
         drawing_direction: String,
+        #[serde(default = "default_normal")]
+        normal: [f64; 3],
+        #[serde(default)]
+        backward: bool,
     },
     Dimension {
         dim_kind: String,
@@ -281,6 +309,16 @@ pub enum CanonicalGeometry {
         first_point: Option<[f64; 3]>,
         second_point: Option<[f64; 3]>,
         rotation_rad: Option<f64>,
+        #[serde(default = "default_one")]
+        dimlfac: f64,
+        #[serde(default = "default_normal")]
+        normal: [f64; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evaluated_p1: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evaluated_p2: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evaluated_dim_line_point: Option<[f64; 3]>,
     },
     Leader {
         leader_kind: String,
@@ -348,6 +386,8 @@ pub enum CanonicalGeometry {
         vertex_count: usize,
         face_count: usize,
         vertices: Vec<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        faces: Vec<Vec<usize>>,
     },
     OtherUnderstood {
         dxf_type: String,
@@ -357,11 +397,23 @@ pub enum CanonicalGeometry {
         raw_byte_len: usize,
         has_proxy_graphics: bool,
         proxy_bbox: Option<[[f64; 3]; 2]>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proxy_lines: Vec<[[f64; 3]; 2]>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proxy_polygons: Vec<Vec<[f64; 3]>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proxy_triangles: Vec<[[f64; 3]; 3]>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proxy_texts: Vec<CanonicalProxyText>,
     },
 }
 
 fn default_normal() -> [f64; 3] {
     [0.0, 0.0, 1.0]
+}
+
+fn default_one() -> f64 {
+    1.0
 }
 
 #[inline]
@@ -492,6 +544,27 @@ pub fn export_canonical_document(
         .collect();
     layouts.sort_by_key(|l| (l.tab_order, l.name.clone()));
 
+    let encoding: LegacyEncoding = encoding_from_code_page(&doc.header.code_page)
+        .or_else(|| encoding_from_code_page("ANSI_1252"))
+        .expect("ANSI_1252 encoding is built in");
+
+    // Pre-index entities owned by anonymous `*D` dimension blocks for O(1) lookup.
+    let mut dim_block_handles: BTreeMap<String, u64> = BTreeMap::new();
+    for br in doc.block_records.iter() {
+        if br.name.starts_with("*D") || br.name.starts_with("*d") {
+            dim_block_handles.insert(br.name.clone(), br.handle.value());
+        }
+    }
+    let mut dim_block_entities: BTreeMap<u64, Vec<&EntityType>> = BTreeMap::new();
+    if !dim_block_handles.is_empty() {
+        for entity in doc.entities() {
+            let owner = entity.common().owner_handle.value();
+            if dim_block_handles.values().any(|&h| h == owner) {
+                dim_block_entities.entry(owner).or_default().push(entity);
+            }
+        }
+    }
+
     let mut drafting = Vec::with_capacity(doc.entity_count());
     for entity in doc.entities() {
         let common = entity.common();
@@ -531,7 +604,28 @@ pub fn export_canonical_document(
             source: "import".to_string(),
         });
 
-        let geometry = map_entity_geometry(entity, bbox);
+        let extracted_proxy = common
+            .graphic_data
+            .as_deref()
+            .map(|bytes| ProxyGraphics::extract_geometry(bytes, encoding));
+
+        let geometry = map_entity_geometry(
+            entity,
+            bbox,
+            doc,
+            &dim_block_handles,
+            &dim_block_entities,
+            extracted_proxy.as_ref(),
+        );
+        let (proxy_lines, proxy_polygons, proxy_triangles, proxy_texts) =
+            if matches!(geometry, CanonicalGeometry::UnknownOpaque { .. }) {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            } else if let Some(pg) = extracted_proxy {
+                let parts = split_proxy_geometry(Some(&pg));
+                (parts.lines, parts.polygons, parts.triangles, parts.texts)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
         let entity_type = match entity {
             EntityType::Unknown(u) if !u.dxf_name.is_empty() => u.dxf_name.clone(),
             EntityType::Extended(e) if !e.class_name().is_empty() => e.class_name().to_string(),
@@ -559,6 +653,10 @@ pub fn export_canonical_document(
             xdata_apps,
             bbox,
             geometry,
+            proxy_lines,
+            proxy_polygons,
+            proxy_triangles,
+            proxy_texts,
         });
     }
 
@@ -575,7 +673,14 @@ pub fn export_canonical_document(
     }
 }
 
-fn map_entity_geometry(entity: &EntityType, bbox: Option<[[f64; 3]; 2]>) -> CanonicalGeometry {
+fn map_entity_geometry(
+    entity: &EntityType,
+    bbox: Option<[[f64; 3]; 2]>,
+    doc: &CadDocument,
+    dim_block_handles: &BTreeMap<String, u64>,
+    dim_block_entities: &BTreeMap<u64, Vec<&EntityType>>,
+    extracted_proxy: Option<&acadrust::entities::proxy_graphics::ExtractedProxyGraphics>,
+) -> CanonicalGeometry {
     match entity {
         EntityType::Point(p) => CanonicalGeometry::Point {
             location: v3(p.location),
@@ -707,6 +812,8 @@ fn map_entity_geometry(entity: &EntityType, bbox: Option<[[f64; 3]; 2]>) -> Cano
             style: t.style.clone(),
             h_align: format!("{:?}", t.horizontal_alignment),
             v_align: format!("{:?}", t.vertical_alignment),
+            normal: v3(t.normal),
+            backward: (t.generation_flags & 2) != 0,
         },
         EntityType::MText(m) => CanonicalGeometry::MText {
             value: m.value.clone(),
@@ -717,6 +824,8 @@ fn map_entity_geometry(entity: &EntityType, bbox: Option<[[f64; 3]; 2]>) -> Cano
             style: m.style.clone(),
             attachment_point: format!("{:?}", m.attachment_point),
             drawing_direction: format!("{:?}", m.drawing_direction),
+            normal: v3(m.normal),
+            backward: false,
         },
         EntityType::Dimension(d) => {
             let base = d.base();
@@ -766,6 +875,27 @@ fn map_entity_geometry(entity: &EntityType, bbox: Option<[[f64; 3]; 2]>) -> Cano
                     None,
                 ),
             };
+            let dimlfac =
+                resolve_effective_dimlfac(&base.common.extended_data, &base.style_name, doc);
+            let is_zero = |p: Option<[f64; 3]>| {
+                p.is_none_or(|v| v[0].abs() < 1e-12 && v[1].abs() < 1e-12 && v[2].abs() < 1e-12)
+            };
+            let eval = if is_zero(first_point)
+                || is_zero(second_point)
+                || dim_block_handles.contains_key(&base.block_name)
+            {
+                if let Some(&block_h) = dim_block_handles.get(&base.block_name) {
+                    if let Some(ents) = dim_block_entities.get(&block_h) {
+                        extract_dim_block_endpoints(ents, base.definition_point)
+                    } else {
+                        EvaluatedDimEndpoints::default()
+                    }
+                } else {
+                    EvaluatedDimEndpoints::default()
+                }
+            } else {
+                EvaluatedDimEndpoints::default()
+            };
             CanonicalGeometry::Dimension {
                 dim_kind: dim_kind.to_string(),
                 block_name: base.block_name.clone(),
@@ -777,6 +907,11 @@ fn map_entity_geometry(entity: &EntityType, bbox: Option<[[f64; 3]; 2]>) -> Cano
                 first_point,
                 second_point,
                 rotation_rad,
+                dimlfac,
+                normal: v3(base.normal),
+                evaluated_p1: eval.p1,
+                evaluated_p2: eval.p2,
+                evaluated_dim_line_point: eval.dim_line_point,
             }
         }
         EntityType::Leader(l) => CanonicalGeometry::Leader {
@@ -930,30 +1065,45 @@ fn map_entity_geometry(entity: &EntityType, bbox: Option<[[f64; 3]; 2]>) -> Cano
             vertex_count: m.vertices.len(),
             face_count: m.faces.len(),
             vertices: m.vertices.iter().copied().map(v3).collect(),
+            faces: m.faces.iter().map(|f| f.vertices.clone()).collect(),
         },
-        EntityType::Unknown(u) => CanonicalGeometry::UnknownOpaque {
-            dxf_name: if u.dxf_name.is_empty() {
-                "ACAD_PROXY_ENTITY".to_string()
-            } else {
-                u.dxf_name.clone()
-            },
-            raw_byte_len: u.raw_dwg_data.as_ref().map_or(0, Vec::len),
-            has_proxy_graphics: u.common.graphic_data.is_some(),
-            proxy_bbox: bbox,
-        },
-        EntityType::Extended(ext) => CanonicalGeometry::UnknownOpaque {
-            dxf_name: {
-                let n = ext.class_name();
-                if n.is_empty() {
+        EntityType::Unknown(u) => {
+            let parts = split_proxy_geometry(extracted_proxy);
+            CanonicalGeometry::UnknownOpaque {
+                dxf_name: if u.dxf_name.is_empty() {
                     "ACAD_PROXY_ENTITY".to_string()
                 } else {
-                    n.to_string()
-                }
-            },
-            raw_byte_len: ext.common.raw_record.as_ref().map_or(0, |r| r.data.len()),
-            has_proxy_graphics: ext.common.graphic_data.is_some(),
-            proxy_bbox: bbox,
-        },
+                    u.dxf_name.clone()
+                },
+                raw_byte_len: u.raw_dwg_data.as_ref().map_or(0, Vec::len),
+                has_proxy_graphics: u.common.graphic_data.is_some(),
+                proxy_bbox: bbox,
+                proxy_lines: parts.lines,
+                proxy_polygons: parts.polygons,
+                proxy_triangles: parts.triangles,
+                proxy_texts: parts.texts,
+            }
+        }
+        EntityType::Extended(ext) => {
+            let parts = split_proxy_geometry(extracted_proxy);
+            CanonicalGeometry::UnknownOpaque {
+                dxf_name: {
+                    let n = ext.class_name();
+                    if n.is_empty() {
+                        "ACAD_PROXY_ENTITY".to_string()
+                    } else {
+                        n.to_string()
+                    }
+                },
+                raw_byte_len: ext.common.raw_record.as_ref().map_or(0, |r| r.data.len()),
+                has_proxy_graphics: ext.common.graphic_data.is_some(),
+                proxy_bbox: bbox,
+                proxy_lines: parts.lines,
+                proxy_polygons: parts.polygons,
+                proxy_triangles: parts.triangles,
+                proxy_texts: parts.texts,
+            }
+        }
         other => CanonicalGeometry::OtherUnderstood {
             dxf_type: EntityKindTag::from_entity(other).as_str().to_string(),
         },
@@ -981,5 +1131,263 @@ fn export_acis_geometry(
         wireframe_point_present: acis.wireframe_point_present,
         wire_count,
         silhouette_count,
+    }
+}
+
+#[derive(Default)]
+struct ProxyGeometryParts {
+    lines: Vec<[[f64; 3]; 2]>,
+    polygons: Vec<Vec<[f64; 3]>>,
+    triangles: Vec<[[f64; 3]; 3]>,
+    texts: Vec<CanonicalProxyText>,
+}
+
+fn split_proxy_geometry(
+    pg: Option<&acadrust::entities::proxy_graphics::ExtractedProxyGraphics>,
+) -> ProxyGeometryParts {
+    match pg {
+        Some(extracted) => ProxyGeometryParts {
+            lines: extracted.lines.clone(),
+            polygons: extracted.polygons.clone(),
+            triangles: extracted.triangles.clone(),
+            texts: extracted
+                .texts
+                .iter()
+                .map(|t| CanonicalProxyText {
+                    text: t.text.clone(),
+                    position: t.position,
+                    height: t.height,
+                    rotation_rad: t.rotation_rad,
+                })
+                .collect(),
+        },
+        None => ProxyGeometryParts::default(),
+    }
+}
+
+/// Resolve effective `dimlfac`:
+/// 1. Entity XDATA `ACAD` `DSTYLE` override code `144`
+/// 2. `doc.dim_styles` entry `dimlfac`
+/// 3. `doc.header.dim_linear_scale`
+/// 4. Default `1.0`
+fn resolve_effective_dimlfac(
+    xdata: &acadrust::xdata::ExtendedData,
+    style_name: &str,
+    doc: &CadDocument,
+) -> f64 {
+    if let Some(record) = xdata.get_record("ACAD") {
+        if let Some(start) = record
+            .values
+            .iter()
+            .position(|v| matches!(v, XDataValue::String(s) if s.eq_ignore_ascii_case("DSTYLE")))
+        {
+            let mut values = record.values[start + 1..].iter();
+            if matches!(values.next(), Some(XDataValue::ControlString(s)) if s == "{") {
+                while let Some(code) = values.next() {
+                    let code = match code {
+                        XDataValue::ControlString(s) if s == "}" => break,
+                        XDataValue::Integer16(c) => *c,
+                        _ => continue,
+                    };
+                    let Some(val) = values.next() else {
+                        break;
+                    };
+                    if code == 144 {
+                        if let XDataValue::Real(v)
+                        | XDataValue::Distance(v)
+                        | XDataValue::ScaleFactor(v) = val
+                        {
+                            if v.is_finite() && *v != 0.0 {
+                                return *v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(style) = doc.dim_styles.get(style_name) {
+        if style.dimlfac.is_finite() && style.dimlfac != 0.0 {
+            return style.dimlfac;
+        }
+    }
+    let header_val = doc.header.dim_linear_scale;
+    if header_val.is_finite() && header_val != 0.0 {
+        return header_val;
+    }
+    1.0
+}
+
+#[derive(Default)]
+struct EvaluatedDimEndpoints {
+    p1: Option<[f64; 3]>,
+    p2: Option<[f64; 3]>,
+    dim_line_point: Option<[f64; 3]>,
+}
+
+/// Extract evaluated witness endpoints (`p1`, `p2`) and dimension baseline midpoint
+/// from an anonymous `*D` dimension block's `Line` and `Point` entities.
+fn extract_dim_block_endpoints(
+    entities: &[&EntityType],
+    definition_point: Vector3,
+) -> EvaluatedDimEndpoints {
+    let mut lines: Vec<(Vector3, Vector3)> = Vec::new();
+    let mut def_points: Vec<Vector3> = Vec::new();
+    let mut other_points: Vec<Vector3> = Vec::new();
+
+    for e in entities {
+        match e {
+            EntityType::Line(ln) => {
+                let d = ln.end - ln.start;
+                let len = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+                if len.is_finite() && len > 1e-9 {
+                    lines.push((ln.start, ln.end));
+                }
+            }
+            EntityType::Point(pt) => {
+                if pt.common.layer.eq_ignore_ascii_case("defpoints") {
+                    def_points.push(pt.location);
+                } else {
+                    other_points.push(pt.location);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let pts = if !def_points.is_empty() {
+        def_points
+    } else {
+        other_points
+    };
+
+    if lines.is_empty() {
+        return EvaluatedDimEndpoints {
+            p1: pts.first().copied().map(v3),
+            p2: pts.get(1).copied().map(v3),
+            dim_line_point: None,
+        };
+    }
+
+    if lines.len() == 1 {
+        let (s, e) = lines[0];
+        let mid = [(s.x + e.x) * 0.5, (s.y + e.y) * 0.5, (s.z + e.z) * 0.5];
+        return EvaluatedDimEndpoints {
+            p1: pts.first().copied().map(v3).or(Some(v3(s))),
+            p2: pts.get(1).copied().map(v3).or(Some(v3(e))),
+            dim_line_point: Some(mid),
+        };
+    }
+
+    let vlen = |v: Vector3| (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+    let vdot = |a: Vector3, b: Vector3| a.x * b.x + a.y * b.y + a.z * b.z;
+    let vcross = |a: Vector3, b: Vector3| {
+        Vector3::new(
+            a.y * b.z - a.z * b.y,
+            a.z * b.x - a.x * b.z,
+            a.x * b.y - a.y * b.x,
+        )
+    };
+    let line_dist = |p: Vector3, a: Vector3, dir: Vector3| vlen(vcross(p - a, dir));
+
+    // Find the line closest to `definition_point` to identify the dimension baseline.
+    let mut best_idx = 0usize;
+    let mut best_score = f64::INFINITY;
+    for (i, &(s, e)) in lines.iter().enumerate() {
+        let d = e - s;
+        let l = vlen(d);
+        if l <= 1e-9 {
+            continue;
+        }
+        let u = Vector3::new(d.x / l, d.y / l, d.z / l);
+        let dist = line_dist(definition_point, s, u);
+        // Prefer closer line; break ties by longer segment.
+        let score = dist - l * 1e-9;
+        if score < best_score {
+            best_score = score;
+            best_idx = i;
+        }
+    }
+
+    let (base_s, base_e) = lines[best_idx];
+    let base_d = base_e - base_s;
+    let base_len = vlen(base_d);
+    let u = Vector3::new(
+        base_d.x / base_len,
+        base_d.y / base_len,
+        base_d.z / base_len,
+    );
+
+    // Collect all segments collinear with the dimension line (handles split dim lines around text).
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    let mut ext_candidates: Vec<(f64, Vector3)> = Vec::new();
+    let tol = 1e-3 + base_len * 1e-4;
+
+    for &(s, e) in &lines {
+        let d = e - s;
+        let l = vlen(d);
+        if l <= 1e-9 {
+            continue;
+        }
+        let dir = Vector3::new(d.x / l, d.y / l, d.z / l);
+        let align = vdot(dir, u).abs();
+        let ds = line_dist(s, base_s, u);
+        let de = line_dist(e, base_s, u);
+        if align > 0.99 && ds <= tol && de <= tol {
+            let ts = vdot(s - base_s, u);
+            let te = vdot(e - base_s, u);
+            t_min = t_min.min(ts).min(te);
+            t_max = t_max.max(ts).max(te);
+        } else if align < 0.9 {
+            // Extension line: take the endpoint farther from the dimension baseline.
+            let far = if ds >= de { s } else { e };
+            let t = vdot(far - base_s, u);
+            ext_candidates.push((t, far));
+        }
+    }
+
+    let dim_mid = if t_min.is_finite() && t_max.is_finite() {
+        let tm = (t_min + t_max) * 0.5;
+        Some([
+            base_s.x + u.x * tm,
+            base_s.y + u.y * tm,
+            base_s.z + u.z * tm,
+        ])
+    } else {
+        Some([
+            (base_s.x + base_e.x) * 0.5,
+            (base_s.y + base_e.y) * 0.5,
+            (base_s.z + base_e.z) * 0.5,
+        ])
+    };
+
+    ext_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut p1 = ext_candidates.first().map(|(_, p)| v3(*p));
+    let mut p2 = (ext_candidates.len() >= 2)
+        .then(|| ext_candidates.last().map(|(_, p)| v3(*p)))
+        .flatten();
+
+    if p1.is_none() || p2.is_none() {
+        let non_def: Vec<Vector3> = pts
+            .iter()
+            .copied()
+            .filter(|p| {
+                let dp = *p - definition_point;
+                vlen(dp) > 1e-6
+            })
+            .collect();
+        if p1.is_none() {
+            p1 = non_def.first().copied().map(v3);
+        }
+        if p2.is_none() {
+            p2 = non_def.get(1).copied().map(v3);
+        }
+    }
+
+    EvaluatedDimEndpoints {
+        p1,
+        p2,
+        dim_line_point: dim_mid,
     }
 }

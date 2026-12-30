@@ -2305,9 +2305,41 @@ impl<'a> DwgObjectWriter<'a> {
         let is_polyline = (flags & 2) != 0;
 
         if !is_polyline {
-            // Edges
-            self.writer.write_bit_long(path.edges.len() as i32);
+            // Pre-expand any Polyline edges into exact Line / CircularArc edges
+            // (preserving bulge arcs and closing segment) so the written edge count
+            // matches every emitted edge record.
+            let mut expanded_edges: Vec<BoundaryEdge> = Vec::with_capacity(path.edges.len());
             for edge in &path.edges {
+                if let BoundaryEdge::Polyline(pe) = edge {
+                    let n = pe.vertices.len();
+                    let seg_count = if pe.is_closed && n >= 2 {
+                        n
+                    } else {
+                        n.saturating_sub(1)
+                    };
+                    for i in 0..seg_count {
+                        let v0 = pe.vertices[i];
+                        let v1 = pe.vertices[(i + 1) % n];
+                        let start = Vector2::new(v0.x, v0.y);
+                        let end = Vector2::new(v1.x, v1.y);
+                        let bulge = v0.z;
+                        if bulge.is_finite() && bulge.abs() > 1e-12 {
+                            if let Some(arc) = polyline_bulge_to_circular_arc(start, end, bulge) {
+                                expanded_edges.push(BoundaryEdge::CircularArc(arc));
+                                continue;
+                            }
+                        }
+                        expanded_edges.push(BoundaryEdge::Line(
+                            crate::entities::hatch::LineEdge { start, end },
+                        ));
+                    }
+                } else {
+                    expanded_edges.push(edge.clone());
+                }
+            }
+            // Edges
+            self.writer.write_bit_long(expanded_edges.len() as i32);
+            for edge in &expanded_edges {
                 match edge {
                     BoundaryEdge::Line(le) => {
                         self.writer.write_byte(1);
@@ -2364,18 +2396,8 @@ impl<'a> DwgObjectWriter<'a> {
                             }
                         }
                     }
-                    BoundaryEdge::Polyline(pe) => {
-                        // Polyline edges should use polyline flag path
-                        self.writer.write_byte(1);
-                        // Simplified: write as line segments
-                        for (i, _v) in pe.vertices.iter().enumerate() {
-                            if i + 1 < pe.vertices.len() {
-                                let s = pe.vertices[i];
-                                let e = pe.vertices[i + 1];
-                                self.writer.write_2raw_double(Vector2::new(s.x, s.y));
-                                self.writer.write_2raw_double(Vector2::new(e.x, e.y));
-                            }
-                        }
+                    BoundaryEdge::Polyline(_) => {
+                        // Already expanded above.
                     }
                 }
             }
@@ -3724,6 +3746,7 @@ impl<'a> DwgObjectWriter<'a> {
             || content.format_value_unit_type != 0
             || content.alignment != 0
             || content.text_style_handle.is_some()
+            || !content.text_style_name.is_empty()
             || content.color != Color::ByBlock
             || content.rotation != 0.0
             || content.scale != 1.0
@@ -7064,8 +7087,112 @@ mod empty_table_format_tests {
             }
         }
     }
+
+    #[test]
+    fn non_polyline_hatch_path_expands_polyline_bulge_arcs() {
+        use crate::entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, PolylineEdge};
+        use crate::io::dwg::dwg_stream_readers::object_reader::entities::{
+            read_hatch_boundary_path_contents, HatchEdge,
+        };
+
+        let mut path = BoundaryPath::new();
+        // Omit POLYLINE flag (bit 2) so the edge-list path executes.
+        path.flags = BoundaryPathFlags::EXTERNAL;
+        path.edges.push(BoundaryEdge::Polyline(PolylineEdge {
+            vertices: vec![
+                Vector3::new(0.0, 0.0, 1.0),  // CCW semicircle bulge to (10, 0)
+                Vector3::new(10.0, 0.0, 0.0), // Straight line to (10, 5)
+                Vector3::new(10.0, 5.0, -0.5), // CW arc back to (0, 0)
+            ],
+            is_closed: true,
+        }));
+
+        let version = DxfVersion::AC1027;
+        let doc = CadDocument::with_version(version);
+        let mut output = DwgObjectWriter::new(&doc).unwrap();
+        output.write_hatch_boundary_path_contents(&path, path.flags.bits() as i32, true);
+        let bytes = output.writer.merge();
+        let handle_bits = output.writer.handle_start_bits();
+
+        let mut reader = DwgMergedReader::new(bytes, version, handle_bits);
+        reader.setup_text_and_handle(handle_bits);
+        let decoded = read_hatch_boundary_path_contents(
+            &mut reader,
+            DwgVersion::from_dxf_version(version).unwrap(),
+            path.flags.bits() as i32,
+            true,
+        );
+        reader.check_error().expect("clean hatch edge stream");
+        assert_eq!(decoded.edges.len(), 3);
+        match &decoded.edges[0] {
+            HatchEdge::Arc(arc) => {
+                assert!((arc.center.x - 5.0).abs() < 1e-9);
+                assert!((arc.center.y - 0.0).abs() < 1e-9);
+                assert!((arc.radius - 5.0).abs() < 1e-9);
+                assert!(arc.ccw);
+                assert!((arc.end_angle - arc.start_angle - std::f64::consts::PI).abs() < 1e-9);
+            }
+            other => panic!("expected CCW CircularArc edge, got {other:?}"),
+        }
+        assert!(matches!(decoded.edges[1], HatchEdge::Line(_)));
+        match &decoded.edges[2] {
+            HatchEdge::Arc(arc) => {
+                assert!(!arc.ccw);
+                assert!(arc.radius > 0.0);
+                let expected_sweep = 4.0 * 0.5f64.atan();
+                assert!((arc.end_angle - arc.start_angle - expected_sweep).abs() < 1e-9);
+            }
+            other => panic!("expected CW CircularArc edge, got {other:?}"),
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "folded_record_tests.rs"]
 mod folded_record_tests;
+
+/// Convert a polyline segment with non-zero bulge into a hatch `CircularArcEdge`.
+/// Matches the DXF/DWG hatch convention where clockwise arcs (`counter_clockwise == false`)
+/// store negated angles advancing by positive sweep.
+fn polyline_bulge_to_circular_arc(
+    start: Vector2,
+    end: Vector2,
+    bulge: f64,
+) -> Option<crate::entities::hatch::CircularArcEdge> {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let chord = (dx * dx + dy * dy).sqrt();
+    if chord <= 1e-12 || !chord.is_finite() {
+        return None;
+    }
+    let abs_b = bulge.abs();
+    let radius = chord * (1.0 + abs_b * abs_b) / (4.0 * abs_b);
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let mid_x = (start.x + end.x) * 0.5;
+    let mid_y = (start.y + end.y) * 0.5;
+    let perp_x = -dy / chord;
+    let perp_y = dx / chord;
+    let h = chord * (1.0 - bulge * bulge) / (4.0 * bulge);
+    let center = Vector2::new(mid_x + perp_x * h, mid_y + perp_y * h);
+
+    let true_start = (start.y - center.y).atan2(start.x - center.x);
+    let sweep = 4.0 * abs_b.atan();
+    let counter_clockwise = bulge > 0.0;
+    let tau = std::f64::consts::TAU;
+    let start_angle = if counter_clockwise {
+        true_start.rem_euclid(tau)
+    } else {
+        (-true_start).rem_euclid(tau)
+    };
+    let end_angle = start_angle + sweep;
+
+    Some(crate::entities::hatch::CircularArcEdge {
+        center,
+        radius,
+        start_angle,
+        end_angle,
+        counter_clockwise,
+    })
+}

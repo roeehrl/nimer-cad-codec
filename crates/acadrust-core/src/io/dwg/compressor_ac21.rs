@@ -35,6 +35,37 @@
 //! (count 1–7 → short literal then match) or a long literal run (count 0 →
 //! next byte is a literal length opcode with upper nibble 0).
 
+/// Maximum AC1021 back-reference match length (`extended-long` encoding limit).
+pub const MAX_MATCH_LENGTH: u32 = 65_791;
+/// Maximum AC1021 back-reference offset (`extended-long` encoding limit).
+pub const MAX_MATCH_OFFSET: u32 = 65_536;
+
+/// Compress data using the AC1021 LZ77 variant, verifying opcode and full
+/// decompression round-trip unconditionally.
+pub fn try_compress_ac21(source: &[u8]) -> Result<Vec<u8>, String> {
+    if source.is_empty() {
+        return Ok(vec![0x00]);
+    }
+
+    let mut compressor = Ac21Compressor::new(source);
+    let compressed = compressor.compress()?;
+    let mut verified = vec![0u8; source.len()];
+    super::decompressor_ac21::decompress_ac21(
+        &compressed,
+        0,
+        compressed.len() as u32,
+        &mut verified,
+    );
+    if verified != source {
+        return Err(format!(
+            "AC1021 compression round-trip mismatch for {} bytes (compressed to {} bytes)",
+            source.len(),
+            compressed.len()
+        ));
+    }
+    Ok(compressed)
+}
+
 /// Compress data using the AC1021 LZ77 variant.
 ///
 /// The output can be decompressed by [`super::decompressor_ac21::decompress_ac21`].
@@ -45,14 +76,7 @@
 /// # Returns
 /// Compressed byte vector
 pub fn compress_ac21(source: &[u8]) -> Vec<u8> {
-    if source.is_empty() {
-        // Empty input: emit a literal length of 8 with no actual data.
-        // The decompressor will read the opcode and immediately exit.
-        return vec![0x00];
-    }
-
-    let mut compressor = Ac21Compressor::new(source);
-    compressor.compress()
+    try_compress_ac21(source).expect("AC1021 compressor internal invariant violated")
 }
 
 // ---------------------------------------------------------------------------
@@ -486,7 +510,26 @@ fn encode_extended_long(length: u32, offset: u32, trailing_lit: u32) -> MatchEnc
 }
 
 /// Choose the most compact opcode encoding for a given match (length, offset).
-fn encode_match(length: u32, offset: u32, trailing_lit: u32) -> MatchEncoding {
+///
+/// Rejects out-of-range match lengths or offsets instead of silently clamping,
+/// and unconditionally verifies encode→decode opcode round-trip.
+fn try_encode_match(length: u32, offset: u32, trailing_lit: u32) -> Result<MatchEncoding, String> {
+    if trailing_lit > 7 {
+        return Err(format!(
+            "AC1021 trailing literal count out of range: {trailing_lit} (max 7)"
+        ));
+    }
+    if !(1..=MAX_MATCH_OFFSET).contains(&offset) {
+        return Err(format!(
+            "AC1021 match offset out of range: {offset} (expected 1..={MAX_MATCH_OFFSET})"
+        ));
+    }
+    if length > MAX_MATCH_LENGTH {
+        return Err(format!(
+            "AC1021 match length out of range: {length} (max {MAX_MATCH_LENGTH})"
+        ));
+    }
+
     // Prefer compact (2 bytes) > short/long (3 bytes) > extended (4 bytes) > extended-long (5 bytes)
     let enc = if (3..=14).contains(&length) && (1..=512).contains(&offset) {
         encode_compact(length, offset, trailing_lit)
@@ -495,40 +538,23 @@ fn encode_match(length: u32, offset: u32, trailing_lit: u32) -> MatchEncoding {
     } else if (3..=18).contains(&length) && (1..=8192).contains(&offset) {
         encode_short(length, offset, trailing_lit)
     } else if length <= 255 && offset <= 0xFFFF {
-        // Extended match: offset has no +1, so offset 0 is technically valid
-        // but we only call this with offset >= 1
         encode_extended(length, offset, trailing_lit)
-    } else if length >= 256 && (1..=65536).contains(&offset) {
+    } else if length >= 256 && (1..=MAX_MATCH_OFFSET).contains(&offset) {
         encode_extended_long(length, offset, trailing_lit)
     } else {
-        // Fallback: clamp to extended-long maximum
-        let clamped_len = length.min(65791);
-        let clamped_off = offset.min(65536).max(1);
-        encode_extended_long(clamped_len, clamped_off, trailing_lit)
+        return Err(format!(
+            "AC1021 match (length={length}, offset={offset}) has no lossless opcode encoding"
+        ));
     };
 
-    // Verify encode→decode roundtrip in debug mode
-    #[cfg(debug_assertions)]
-    {
-        let (dec_len, dec_off, dec_trail) = verify_decode_match(&enc.bytes[..enc.len as usize]);
-        debug_assert_eq!(
-            dec_len, length,
-            "encode_match roundtrip length mismatch: encoded {}, decoded {} (offset={}, trail={})",
-            length, dec_len, offset, trailing_lit
-        );
-        debug_assert_eq!(
-            dec_off, offset,
-            "encode_match roundtrip offset mismatch: encoded {}, decoded {} (length={}, trail={})",
-            offset, dec_off, length, trailing_lit
-        );
-        debug_assert_eq!(
-            dec_trail, trailing_lit,
-            "encode_match roundtrip trailing_lit mismatch: encoded {}, decoded {} (length={}, offset={})",
-            trailing_lit, dec_trail, length, offset
-        );
+    let (dec_len, dec_off, dec_trail) = verify_decode_match(&enc.bytes[..enc.len as usize]);
+    if (dec_len, dec_off, dec_trail) != (length, offset, trailing_lit) {
+        return Err(format!(
+            "AC1021 encode_match round-trip mismatch: expected ({length}, {offset}, {trailing_lit}), got ({dec_len}, {dec_off}, {dec_trail})"
+        ));
     }
 
-    enc
+    Ok(enc)
 }
 
 // ---------------------------------------------------------------------------
@@ -543,8 +569,7 @@ fn encode_match(length: u32, offset: u32, trailing_lit: u32) -> MatchEncoding {
 /// The opcode byte MUST have upper nibble 0 (values 0x00–0x0F) so that
 /// the match-chain loop in the decompressor correctly exits and treats
 /// it as a literal length opcode.
-/// Decode a match opcode (for verification). Returns (length, offset, trailing_lit).
-#[cfg(debug_assertions)]
+/// Decode a match opcode (for unconditional verification). Returns (length, offset, trailing_lit).
 fn verify_decode_match(bytes: &[u8]) -> (u32, u32, u32) {
     let mut si: u32 = 0;
     let mut op = bytes[si as usize] as u32;
@@ -722,9 +747,8 @@ impl<'a> Ac21Compressor<'a> {
         let mut chain_count = 0;
 
         let max_len = (self.source.len() - pos) as u32;
-        // Cap match length at what the opcodes can encode (65791 for extended-long,
-        // but practically we cap at something reasonable)
-        let max_match = max_len.min(65791);
+        // Cap match length at what the opcodes can encode (65791 for extended-long).
+        let max_match = max_len.min(MAX_MATCH_LENGTH);
 
         while chain_pos >= 0 && chain_count < MAX_CHAIN {
             let candidate = chain_pos as usize;
@@ -818,10 +842,10 @@ impl<'a> Ac21Compressor<'a> {
     }
 
     /// Main compression entry point.
-    fn compress(&mut self) -> Vec<u8> {
+    fn compress(&mut self) -> Result<Vec<u8>, String> {
         let src_len = self.source.len();
         if src_len == 0 {
-            return vec![0x00];
+            return Ok(vec![0x00]);
         }
 
         // For inputs < 8 bytes, we can't use normal literal encoding
@@ -839,7 +863,7 @@ impl<'a> Ac21Compressor<'a> {
             let dst = &mut self.output[base..base + 8];
             // Length 8 has identity permutation — straight copy
             dst.copy_from_slice(&padded);
-            return std::mem::take(&mut self.output);
+            return Ok(std::mem::take(&mut self.output));
         }
 
         let mut pos: usize = 0;
@@ -934,7 +958,7 @@ impl<'a> Ac21Compressor<'a> {
             }
 
             // We have a match. Emit it.
-            self.emit_match_sequence(pos, match_len, match_off);
+            self.emit_match_sequence(pos, match_len, match_off)?;
             last_was_match = true;
             // Update hash for matched bytes
             let end = pos + match_len as usize;
@@ -954,7 +978,7 @@ impl<'a> Ac21Compressor<'a> {
 
                 if next_len >= MIN_MATCH {
                     // Chain the match directly (trailing_lit = 0)
-                    self.emit_chained_match(next_len, next_off);
+                    self.emit_chained_match(next_len, next_off)?;
                     let end = pos + next_len as usize;
                     for i in pos..end {
                         self.insert_hash(i);
@@ -983,7 +1007,7 @@ impl<'a> Ac21Compressor<'a> {
                         // START of a fresh copy_decompressed_chunks call,
                         // which does NOT perform the 0xF_ → 0x0_ unmask
                         // that the inner chain loop does.
-                        self.emit_match_sequence(pos, gl, go);
+                        self.emit_match_sequence(pos, gl, go)?;
                         let end = pos + gl as usize;
                         for i in pos..end {
                             self.insert_hash(i);
@@ -1014,7 +1038,7 @@ impl<'a> Ac21Compressor<'a> {
             }
         }
 
-        std::mem::take(&mut self.output)
+        Ok(std::mem::take(&mut self.output))
     }
 
     /// Find the first position >= 8 where a match exists.
@@ -1051,22 +1075,22 @@ impl<'a> Ac21Compressor<'a> {
 
     /// Emit the first match in a sequence (after a literal run).
     /// The trailing literal is initially 0 (no trailing literals).
-    fn emit_match_sequence(&mut self, _pos: usize, length: u32, offset: u32) {
-        debug_assert!(
-            offset as usize <= _pos,
-            "emit_match_sequence: offset {} > pos {} (impossible back-reference)",
-            offset,
-            _pos
-        );
-        let enc = encode_match(length, offset, 0);
+    fn emit_match_sequence(&mut self, pos: usize, length: u32, offset: u32) -> Result<(), String> {
+        if offset as usize > pos {
+            return Err(format!(
+                "AC1021 impossible back-reference: offset {offset} > position {pos}"
+            ));
+        }
+        let enc = try_encode_match(length, offset, 0)?;
         self.output
             .extend_from_slice(&enc.bytes[..enc.len as usize]);
+        Ok(())
     }
 
     /// Emit a chained match (trailing_lit = 0, within the match chain loop).
     /// The opcode's upper nibble must not be 0 (that would break the chain).
-    fn emit_chained_match(&mut self, length: u32, offset: u32) {
-        let enc = encode_match(length, offset, 0);
+    fn emit_chained_match(&mut self, length: u32, offset: u32) -> Result<(), String> {
+        let enc = try_encode_match(length, offset, 0)?;
 
         // If the opcode has upper nibble 0 (long match format), the decompressor's
         // chain loop would exit instead of processing it. We need to handle this:
@@ -1082,6 +1106,7 @@ impl<'a> Ac21Compressor<'a> {
             self.output
                 .extend_from_slice(&enc.bytes[..enc.len as usize]);
         }
+        Ok(())
     }
 
     /// Patch the trailing literal count of the last emitted match opcode.
@@ -1727,5 +1752,28 @@ mod tests {
             let decoded = decode_literal_length(&encoded);
             assert_eq!(decoded, len, "literal length {} roundtrip failed", len);
         }
+    }
+
+    #[test]
+    fn test_try_encode_match_rejects_out_of_bounds_without_clamping() {
+        assert!(try_encode_match(MAX_MATCH_LENGTH + 1, 16, 0).is_err());
+        assert!(try_encode_match(300, MAX_MATCH_OFFSET + 1, 0).is_err());
+        assert!(try_encode_match(10, 0, 0).is_err());
+        assert!(try_encode_match(100, MAX_MATCH_OFFSET, 0).is_err());
+        assert!(try_encode_match(10, 10, 8).is_err());
+        // Valid boundary cases succeed and round-trip identically.
+        assert!(try_encode_match(MAX_MATCH_LENGTH, MAX_MATCH_OFFSET, 7).is_ok());
+        assert!(try_encode_match(256, MAX_MATCH_OFFSET, 0).is_ok());
+        assert!(try_encode_match(255, MAX_MATCH_OFFSET - 1, 7).is_ok());
+    }
+
+    #[test]
+    fn test_roundtrip_match_exceeding_max_match_length() {
+        // Long run > MAX_MATCH_LENGTH forces multiple bounded extended-long matches.
+        let mut data = vec![0u8; MAX_MATCH_LENGTH as usize + 1024];
+        for (i, b) in data[..16].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+        }
+        roundtrip(&data);
     }
 }
