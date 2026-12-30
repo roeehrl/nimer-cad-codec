@@ -887,8 +887,11 @@ impl DwgBitReader {
                 let offset = self.read_handle_bytes(counter);
                 reference_handle.wrapping_sub(offset)
             }
-            // Invalid code — return 0, carrying no form
-            _ => return (0, None),
+            // Invalid code — invalidate reader state and return 0, carrying no form
+            _ => {
+                self.invalidate("Invalid DWG handle reference code");
+                return (0, None);
+            }
         };
         let carried = HandleRefForm {
             code,
@@ -1858,5 +1861,16 @@ mod tests {
         assert_eq!(reader.read_bit_long(), 0);
         assert_eq!(reader.bit_desync_count(), 3);
         assert_eq!(reader.bit_desync_offsets(), &[0, 2, 4]);
+    }
+
+    #[test]
+    fn invalid_handle_reference_code_invalidates_reader() {
+        // Code 0x7 (0x70) is not a valid DWG handle reference code.
+        let mut reader = DwgBitReader::new(vec![0x70, 0x01], DwgVersion::AC18, DxfVersion::AC1018);
+        let mut ref_type = DwgReferenceType::Undefined;
+        let (handle, form) = reader.read_handle_reference_formed(10, &mut ref_type);
+        assert_eq!(handle, 0);
+        assert!(form.is_none());
+        assert!(reader.has_error());
     }
 }

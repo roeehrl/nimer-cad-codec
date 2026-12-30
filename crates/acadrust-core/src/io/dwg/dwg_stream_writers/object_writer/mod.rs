@@ -211,6 +211,8 @@ pub struct DwgObjectWriter<'a> {
     /// its DIMSTYLE's reactors (and a deleted VIEWPORT in its layout's), and
     /// readers report "Object handle not found" / "Object was erased".
     pub(super) live_handles: std::sync::Arc<HashSet<u64>>,
+    /// Entities skipped/dropped during DWG serialization (handle, label, reason).
+    pub(super) dropped_entities: Vec<(Handle, String, &'static str)>,
 }
 
 struct ParallelEntityBatch {
@@ -220,6 +222,7 @@ struct ParallelEntityBatch {
     registered_handles: HashSet<u64>,
     class_instance_counts: HashMap<i16, i32>,
     class_counts_complete: bool,
+    dropped_entities: Vec<(Handle, String, &'static str)>,
 }
 
 impl<'a> DwgObjectWriter<'a> {
@@ -364,6 +367,7 @@ impl<'a> DwgObjectWriter<'a> {
                 paper_space_block_handle(document),
             )),
             live_handles: std::sync::Arc::new(Self::build_live_handles(document)),
+            dropped_entities: Vec::new(),
             block_ordinals: std::sync::Arc::new(
                 control_order(document, paper_space_block_handle(document))
                     .enumerate()
@@ -2311,6 +2315,7 @@ impl<'a> DwgObjectWriter<'a> {
             block_users: std::sync::Arc::clone(&self.block_users),
             entity_modes: std::sync::Arc::clone(&self.entity_modes),
             live_handles: std::sync::Arc::clone(&self.live_handles),
+            dropped_entities: Vec::new(),
             block_ordinals: std::sync::Arc::clone(&self.block_ordinals),
             owner_overrides: HashMap::new(),
             linetype_handles: HashMap::new(),
@@ -2328,6 +2333,7 @@ impl<'a> DwgObjectWriter<'a> {
             registered_handles: worker.registered_handles,
             class_instance_counts: worker.class_instance_counts,
             class_counts_complete: worker.class_counts_complete,
+            dropped_entities: worker.dropped_entities,
         }
     }
 
@@ -2354,6 +2360,7 @@ impl<'a> DwgObjectWriter<'a> {
             *self.class_instance_counts.entry(class_number).or_default() += count;
         }
         self.class_counts_complete &= batch.class_counts_complete;
+        self.dropped_entities.extend(batch.dropped_entities);
     }
 
     /// Write a BLOCK_HEADER (block record) object with explicit entity handles.

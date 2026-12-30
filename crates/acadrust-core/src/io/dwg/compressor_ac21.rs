@@ -754,8 +754,12 @@ impl<'a> Ac21Compressor<'a> {
             let candidate = chain_pos as usize;
             let offset = pos - candidate;
 
-            if offset >= MAX_OFFSET || offset == 0 {
-                chain_pos = self.prev[candidate & WINDOW_MASK];
+            if offset > MAX_OFFSET || offset == 0 {
+                let prev_pos = self.prev[candidate & WINDOW_MASK];
+                if prev_pos >= chain_pos {
+                    break;
+                }
+                chain_pos = prev_pos;
                 chain_count += 1;
                 continue;
             }
@@ -766,7 +770,11 @@ impl<'a> Ac21Compressor<'a> {
                 && self.source[candidate + best_len as usize]
                     != self.source[pos + best_len as usize]
             {
-                chain_pos = self.prev[candidate & WINDOW_MASK];
+                let prev_pos = self.prev[candidate & WINDOW_MASK];
+                if prev_pos >= chain_pos {
+                    break;
+                }
+                chain_pos = prev_pos;
                 chain_count += 1;
                 continue;
             }
@@ -779,6 +787,17 @@ impl<'a> Ac21Compressor<'a> {
                 len += 1;
             }
 
+            // Offset 65536 is only encodable by extended-long (length >= 256).
+            if offset == MAX_OFFSET && len < 256 {
+                let prev_pos = self.prev[candidate & WINDOW_MASK];
+                if prev_pos >= chain_pos {
+                    break;
+                }
+                chain_pos = prev_pos;
+                chain_count += 1;
+                continue;
+            }
+
             if len > best_len {
                 best_len = len;
                 best_offset = offset as u32;
@@ -787,7 +806,11 @@ impl<'a> Ac21Compressor<'a> {
                 }
             }
 
-            chain_pos = self.prev[candidate & WINDOW_MASK];
+            let prev_pos = self.prev[candidate & WINDOW_MASK];
+            if prev_pos >= chain_pos {
+                break;
+            }
+            chain_pos = prev_pos;
             chain_count += 1;
         }
 

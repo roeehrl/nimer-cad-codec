@@ -220,6 +220,38 @@ pub fn build_document_report(
     }
 
     let mut warnings = Vec::new();
+    if operation == "write" && format == CadFormat::Dwg {
+        for diag in acadrust::DwgWriter::write_diagnostics(doc) {
+            if diag.code == "dropped-entity" {
+                counts.lost += 1;
+                if items.len() < 500 {
+                    items.push(ReportItem {
+                        status: PreservationStatus::Lost,
+                        handle: format_handle(diag.handle.value()),
+                        entity_type: diag.table.clone(),
+                        sheet: "Model".to_string(),
+                        message_he: format!(
+                            "העצם '{}' הושמט בכתיבת DWG ({})",
+                            diag.table,
+                            diag.handle.value()
+                        ),
+                        message_en: diag.message.clone(),
+                    });
+                }
+                if warnings.len() < 100 {
+                    warnings.push(ReportWarning {
+                        code: "dropped_entity".to_string(),
+                        message_he: format!(
+                            "עצם '{}' ({:X}) הושמט בכתיבת קובץ DWG",
+                            diag.table,
+                            diag.handle.value()
+                        ),
+                        message_en: diag.message,
+                    });
+                }
+            }
+        }
+    }
     for notif in doc.notifications.iter() {
         let msg = notif.message.trim();
         if msg.starts_with("Reading DWG file")

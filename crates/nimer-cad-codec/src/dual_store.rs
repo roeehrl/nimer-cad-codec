@@ -11,7 +11,7 @@ use acadrust::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::canonical::{export_canonical_document, CanonicalCodecOutput};
+use crate::canonical::{export_canonical_document_with_skipped, CanonicalCodecOutput};
 use crate::compact_index::{CompactEntityIndex, CompactMemoryStats};
 use crate::error::{
     detect_format_and_encryption, format_version_code, CadFormat, CodecError, Result,
@@ -153,9 +153,21 @@ impl LosslessDrawing {
     /// Export full canonical drafting JSON + `FileReport`.
     pub fn to_canonical_output(&self) -> CanonicalCodecOutput {
         let ver_str = format_version_code(self.source_version);
-        let report =
+        let mut report =
             build_document_report(&self.doc, self.source_format, self.source_version, "read");
-        let document = export_canonical_document(&self.doc, &ver_str);
+        let (document, skipped_proxy_records) =
+            export_canonical_document_with_skipped(&self.doc, &ver_str);
+        if skipped_proxy_records > 0 {
+            report.warnings.push(crate::report::ReportWarning {
+                code: "proxy_skipped_records".to_string(),
+                message_he: format!(
+                    "דולגו {skipped_proxy_records} רשומות גרפיקת תצוגה לא נתמכות או פגומות"
+                ),
+                message_en: format!(
+                    "Skipped {skipped_proxy_records} unsupported or malformed proxy-graphics records"
+                ),
+            });
+        }
         CanonicalCodecOutput {
             report,
             format: self.source_format.as_str().to_string(),

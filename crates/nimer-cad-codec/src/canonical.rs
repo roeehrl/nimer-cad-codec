@@ -677,6 +677,15 @@ pub fn export_canonical_document(
     doc: &CadDocument,
     file_version_label: &str,
 ) -> CanonicalDocumentEnvelope {
+    export_canonical_document_with_skipped(doc, file_version_label).0
+}
+
+/// Export a `CadDocument` into the canonical JSON envelope, also returning the
+/// total number of proxy-graphics records skipped across all entities.
+pub(crate) fn export_canonical_document_with_skipped(
+    doc: &CadDocument,
+    file_version_label: &str,
+) -> (CanonicalDocumentEnvelope, usize) {
     let (mapped_units, units_explicit) =
         map_units(doc.header.insertion_units, doc.header.measurement);
     let units_str = if !units_explicit && doc.header.measurement != 0 {
@@ -784,6 +793,7 @@ pub fn export_canonical_document(
     }
 
     let mut drafting = Vec::with_capacity(doc.entity_count());
+    let mut skipped_proxy_records = 0usize;
     for entity in doc.entities() {
         let common = entity.common();
         let handle_val = common.handle.value();
@@ -826,6 +836,9 @@ pub fn export_canonical_document(
         let extracted_proxy = proxy_bytes
             .as_deref()
             .map(|bytes| ProxyGraphics::extract_geometry(bytes, encoding));
+        if let Some(pg) = extracted_proxy.as_ref() {
+            skipped_proxy_records = skipped_proxy_records.saturating_add(pg.skipped_records);
+        }
 
         let geometry = map_entity_geometry(
             entity,
@@ -879,25 +892,28 @@ pub fn export_canonical_document(
         });
     }
 
-    CanonicalDocumentEnvelope {
-        schema_version: 1,
-        engine_version: env!("CARGO_PKG_VERSION").to_string(),
-        units,
-        units_explicit,
-        header_insunits: doc.header.insertion_units,
-        header_measurement: doc.header.measurement,
-        header_lunits: doc.header.linear_unit_format,
-        insbase: v3(doc.header.model_space_insertion_base),
-        extmin: v3(doc.header.model_space_extents_min),
-        extmax: v3(doc.header.model_space_extents_max),
-        ucsorg: v3(doc.header.model_space_ucs_origin),
-        survey_offset: [0.0, 0.0, 0.0],
-        tolerance_m: 0.001,
-        layers,
-        blocks,
-        layouts,
-        drafting,
-    }
+    (
+        CanonicalDocumentEnvelope {
+            schema_version: 1,
+            engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            units,
+            units_explicit,
+            header_insunits: doc.header.insertion_units,
+            header_measurement: doc.header.measurement,
+            header_lunits: doc.header.linear_unit_format,
+            insbase: v3(doc.header.model_space_insertion_base),
+            extmin: v3(doc.header.model_space_extents_min),
+            extmax: v3(doc.header.model_space_extents_max),
+            ucsorg: v3(doc.header.model_space_ucs_origin),
+            survey_offset: [0.0, 0.0, 0.0],
+            tolerance_m: 0.001,
+            layers,
+            blocks,
+            layouts,
+            drafting,
+        },
+        skipped_proxy_records,
+    )
 }
 
 fn map_entity_geometry(

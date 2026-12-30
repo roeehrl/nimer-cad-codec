@@ -126,6 +126,7 @@ impl CheckedProxyGraphics {
                         ProxyGraphicRecord::UnicodeText(text) => {
                             CheckedProxyGraphicRecord::UnicodeText(text)
                         }
+                        ProxyGraphicRecord::Command(cmd) => CheckedProxyGraphicRecord::Command(cmd),
                         ProxyGraphicRecord::Unknown { record_type, data } => {
                             CheckedProxyGraphicRecord::Unknown { record_type, data }
                         }

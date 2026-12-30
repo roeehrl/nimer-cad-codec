@@ -44,6 +44,8 @@ pub enum ProxyGraphicRecord {
     FillOff,
     /// Type 36: a single-line UTF-16 text primitive.
     UnicodeText(ProxyUnicodeText),
+    /// A typed drawing or trait command decoded by `records::decode`.
+    Command(ProxyGraphicCommand),
     /// A record whose payload is not interpreted by this version of acadrust.
     Unknown { record_type: u32, data: Vec<u8> },
 }
@@ -127,6 +129,9 @@ impl super::EntityCommon {
 }
 
 fn decode_record(record_type: u32, payload: &[u8]) -> ProxyGraphicRecord {
+    if let Ok(Some(cmd)) = records::decode(record_type, payload) {
+        return ProxyGraphicRecord::Command(cmd);
+    }
     match record_type {
         21 if payload.is_empty() => ProxyGraphicRecord::FillOff,
         36 => decode_unicode_text(payload)
@@ -146,6 +151,7 @@ fn encode_record(record: &ProxyGraphicRecord) -> Option<(u32, Vec<u8>)> {
     match record {
         ProxyGraphicRecord::FillOff => Some((21, Vec::new())),
         ProxyGraphicRecord::UnicodeText(text) => Some((36, encode_unicode_text(text))),
+        ProxyGraphicRecord::Command(cmd) => records::encode(cmd),
         ProxyGraphicRecord::Unknown { record_type, data } => Some((*record_type, data.clone())),
     }
 }

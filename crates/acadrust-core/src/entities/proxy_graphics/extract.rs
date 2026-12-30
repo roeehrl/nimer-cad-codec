@@ -156,10 +156,7 @@ impl ProxyGraphics {
                     let xformed: Vec<[f64; 3]> =
                         pts.iter().map(|p| transform_point(&current, *p)).collect();
                     if xformed.len() >= 3 {
-                        for i in 1..xformed.len() - 1 {
-                            out.triangles
-                                .push([xformed[0], xformed[i], xformed[i + 1]]);
-                        }
+                        triangulate_polygon_3d(&xformed, &[], &mut out.triangles);
                         out.polygons.push(xformed);
                     } else if xformed.len() == 2 {
                         out.lines.push([xformed[0], xformed[1]]);
@@ -323,10 +320,16 @@ fn mul_mat4(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
 }
 
 fn transform_point(m: &[f64; 16], p: Vector3) -> [f64; 3] {
+    let w = m[12] * p.x + m[13] * p.y + m[14] * p.z + m[15];
+    let inv_w = if w.is_finite() && w.abs() > 1e-12 {
+        1.0 / w
+    } else {
+        1.0
+    };
     [
-        m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3],
-        m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
-        m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11],
+        (m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3]) * inv_w,
+        (m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7]) * inv_w,
+        (m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]) * inv_w,
     ]
 }
 
@@ -801,4 +804,53 @@ fn point_in_triangle_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> b
     let o2 = orient2d(b, c, p);
     let o3 = orient2d(c, a, p);
     o1 >= -1e-12 && o2 >= -1e-12 && o3 >= -1e-12
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transform_point_applies_homogeneous_w_divide() {
+        let mut m = IDENTITY_4X4;
+        m[3] = 4.0;
+        m[7] = 6.0;
+        m[11] = 2.0;
+        m[15] = 2.0;
+        let p = transform_point(&m, Vector3::new(2.0, 4.0, 6.0));
+        assert!((p[0] - 3.0).abs() < 1e-9);
+        assert!((p[1] - 5.0).abs() < 1e-9);
+        assert!((p[2] - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn concave_polygon_triangulation_avoids_exterior_triangles() {
+        // L-shaped concave polygon in XY plane (area = 3.0).
+        let l_shape = vec![
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let mut tris = Vec::new();
+        triangulate_polygon_3d(&l_shape, &[], &mut tris);
+        assert_eq!(tris.len(), 4);
+        let total_area: f64 = tris
+            .iter()
+            .map(|t| {
+                0.5 * ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1])
+                    - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]))
+                    .abs()
+            })
+            .sum();
+        assert!((total_area - 3.0).abs() < 1e-9);
+        // No triangle centroid may lie in the missing upper-right quadrant (x > 1, y > 1).
+        for t in &tris {
+            let cx = (t[0][0] + t[1][0] + t[2][0]) / 3.0;
+            let cy = (t[0][1] + t[1][1] + t[2][1]) / 3.0;
+            assert!(!(cx > 1.0 + 1e-6 && cy > 1.0 + 1e-6));
+        }
+    }
 }

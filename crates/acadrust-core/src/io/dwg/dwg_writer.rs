@@ -246,7 +246,7 @@ impl DwgWriter {
         unnamed("VPORT", document.vports.iter(), &mut records);
         unnamed("APPID", document.app_ids.iter(), &mut records);
         unnamed("DIMSTYLE", document.dim_styles.iter(), &mut records);
-        records
+        let mut diagnostics: Vec<DwgWriteDiagnostic> = records
             .into_iter()
             .map(|(table, handle)| DwgWriteDiagnostic {
                 code: "unnamed-table-record".to_string(),
@@ -258,7 +258,61 @@ impl DwgWriter {
                     handle.value()
                 ),
             })
-            .collect()
+            .collect();
+        for entity in document.entities() {
+            match entity {
+                crate::entities::EntityType::Unknown(e) => {
+                    let incompatible = e
+                        .dwg_source_version
+                        .is_some_and(|src| src != document.version);
+                    if e.raw_dwg_data.is_none() || incompatible {
+                        let entity_label = if e.dxf_name.is_empty() {
+                            "UNKNOWN"
+                        } else {
+                            e.dxf_name.as_str()
+                        };
+                        let reason = if e.raw_dwg_data.is_none() {
+                            "missing raw DWG payload"
+                        } else {
+                            "raw DWG payload version does not match target version"
+                        };
+                        diagnostics.push(DwgWriteDiagnostic {
+                            code: "dropped-entity".to_string(),
+                            table: entity_label.to_string(),
+                            handle: e.common.handle,
+                            message: format!(
+                                "{entity_label} {:#X} is dropped during DWG write ({reason})",
+                                e.common.handle.value()
+                            ),
+                        });
+                    }
+                }
+                crate::entities::EntityType::Extended(e) => {
+                    let dropped = matches!(
+                        &e.data,
+                        crate::entities::ExtendedEntityData::Legacy(_)
+                    ) || matches!(
+                        &e.data,
+                        crate::entities::ExtendedEntityData::DynamicBlock(data)
+                            if data.entity_dxf_name().is_none()
+                    );
+                    if dropped {
+                        let entity_label = e.class_name();
+                        diagnostics.push(DwgWriteDiagnostic {
+                            code: "dropped-entity".to_string(),
+                            table: entity_label.to_string(),
+                            handle: e.common.handle,
+                            message: format!(
+                                "{entity_label} {:#X} is dropped during DWG write (unsupported extended entity payload)",
+                                e.common.handle.value()
+                            ),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        diagnostics
     }
 }
 

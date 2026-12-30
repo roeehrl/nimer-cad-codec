@@ -12,7 +12,7 @@
 //! polylines and preview of its proxy graphics. The toolset modules read and
 //! edit the class bodies.
 
-use crate::entities::{ProxyGraphicRecord, ProxyGraphics};
+use crate::entities::{ProxyGraphicCommand, ProxyGraphicRecord, ProxyGraphics};
 use crate::types::{DxfVersion, Handle, Vector3};
 
 /// A toolset that registers its own classes in a drawing.
@@ -425,6 +425,10 @@ pub(crate) fn decode_preview(graphic_data: Option<&[u8]>) -> Vec<PreviewRecord> 
         .map(|record| match record {
             ProxyGraphicRecord::FillOff => PreviewRecord::FillOff,
             ProxyGraphicRecord::UnicodeText(text) => PreviewRecord::Text(text.text),
+            ProxyGraphicRecord::Command(ProxyGraphicCommand::Polyline(pts)) => {
+                PreviewRecord::Polyline(pts)
+            }
+            ProxyGraphicRecord::Command(cmd) => PreviewRecord::Other(cmd.record_type()),
             ProxyGraphicRecord::Unknown { record_type, data } => {
                 if record_type == 6 {
                     polyline_from_type6(&data)
@@ -473,6 +477,10 @@ pub fn decode_profiles(graphic_data: Option<&[u8]>) -> Vec<Vec<Vector3>> {
         .records
         .into_iter()
         .filter_map(|record| match record {
+            ProxyGraphicRecord::Command(ProxyGraphicCommand::Polyline(pts)) => {
+                ((2..=MAX_POINTS).contains(&pts.len()) && pts.iter().copied().all(point_is_finite))
+                    .then_some(pts)
+            }
             ProxyGraphicRecord::Unknown {
                 record_type: 6,
                 data,

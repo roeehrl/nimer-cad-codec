@@ -322,7 +322,27 @@ impl<'a> DwgObjectWriter<'a> {
                 if let Some(ref raw_data) = e.raw_dwg_data {
                     if self.raw_passthrough_compatible(e.dwg_source_version) {
                         self.register_raw_entity(e.common.handle, raw_data, e.dwg_handle_bits);
+                    } else {
+                        self.dropped_entities.push((
+                            e.common.handle,
+                            if e.dxf_name.is_empty() {
+                                "UNKNOWN".to_string()
+                            } else {
+                                e.dxf_name.clone()
+                            },
+                            "incompatible-dwg-version",
+                        ));
                     }
+                } else {
+                    self.dropped_entities.push((
+                        e.common.handle,
+                        if e.dxf_name.is_empty() {
+                            "UNKNOWN".to_string()
+                        } else {
+                            e.dxf_name.clone()
+                        },
+                        "missing-raw-dwg-data",
+                    ));
                 }
             }
         }
@@ -394,9 +414,21 @@ impl<'a> DwgObjectWriter<'a> {
                 self.class_type_code("LAYOUTPRINTCONFIG", 0)
             }
             ExtendedEntityData::Format(_) => self.class_type_code("Format", 0),
-            ExtendedEntityData::Legacy(_) => return,
+            ExtendedEntityData::Legacy(_) => {
+                self.dropped_entities.push((
+                    e.common.handle,
+                    e.class_name().to_string(),
+                    "legacy-extended-entity",
+                ));
+                return;
+            }
             ExtendedEntityData::DynamicBlock(data) => {
                 let Some(name) = data.entity_dxf_name() else {
+                    self.dropped_entities.push((
+                        e.common.handle,
+                        e.class_name().to_string(),
+                        "unnamed-dynamic-block-entity",
+                    ));
                     return;
                 };
                 self.class_type_code(name, 0)
