@@ -457,3 +457,233 @@ fn canonical_exports_dimension_dimlfac_block_endpoints_text_normal_backward_and_
         .unwrap();
     assert_eq!(faces, vec![vec![0, 1, 2, 3]]);
 }
+
+#[test]
+fn header_units_insbase_hatch_normal_insert_spacing_dim_ticks_proxy_and_shx() {
+    use acadrust::entities::extended_entity::{
+        ExtendedEntity, ExtendedEntityData, ProxyEntityData,
+    };
+    use acadrust::entities::insert::Insert;
+    use acadrust::tables::TextStyle;
+    use nimer_cad_codec::{build_conversion_report, PreservationStatus};
+
+    // 1. C1/C2/C3: metric INSUNITS, explicit flag, header metadata & extended codes (7=km, 14=dm).
+    let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+    doc.header.insertion_units = 5; // cm
+    doc.header.measurement = 1;
+    doc.header.linear_unit_format = 2;
+    doc.header.model_space_insertion_base = Vector3::new(100.0, 200.0, 0.0);
+    doc.header.model_space_extents_min = Vector3::new(-10.0, -20.0, 0.0);
+    doc.header.model_space_extents_max = Vector3::new(500.0, 300.0, 50.0);
+    doc.header.model_space_ucs_origin = Vector3::new(1.0, 2.0, 3.0);
+
+    // 2. Israeli 7-bit SHX font style (MORAN_M, backward=true)
+    let mut moran = TextStyle::new("STYLE_A");
+    moran.font_file = "MORAN_M".to_string();
+    moran.flags.backward = true;
+    doc.text_styles.add(moran).unwrap();
+
+    let mut shx_text = Text::with_value("p/ tufk", Vector3::new(1.0, 1.0, 0.0));
+    shx_text.style = "STYLE_A".to_string();
+    shx_text.generation_flags = 2;
+    doc.add_entity(EntityType::Text(shx_text)).unwrap();
+
+    // 3. C4: Insert array spacings
+    let mut ins = Insert::new("CHAIR", Vector3::new(10.0, 20.0, 0.0));
+    ins.column_count = 3;
+    ins.row_count = 2;
+    ins.column_spacing = 1.5;
+    ins.row_spacing = 2.5;
+    doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+    // 4. C6: Hatch normal
+    let mut hatch = Hatch::new();
+    hatch.normal = Vector3::new(0.0, 0.0, -1.0);
+    doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+
+    // 5. C7: Dimension with 45-degree tick marks in *D2 block + insertion rotation/offset.
+    //    Ticks have |dot(dir, u)| = 0.707 and MUST NOT be chosen as extension lines.
+    let mut br = BlockRecord::new("*D2");
+    let br_h = Handle::new(0x0D02);
+    br.handle = br_h;
+    doc.block_records.add(br).unwrap();
+    let add_blk_line = |doc: &mut CadDocument, x0: f64, y0: f64, x1: f64, y1: f64| {
+        let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+        ln.common.owner_handle = br_h;
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+    };
+    // Baseline in block local coords: (0, 10) -> (40, 10)
+    add_blk_line(&mut doc, 0.0, 10.0, 40.0, 10.0);
+    // True perpendicular extension lines: x=0 and x=40 going down to y=0
+    add_blk_line(&mut doc, 0.0, 0.0, 0.0, 12.0);
+    add_blk_line(&mut doc, 40.0, 0.0, 40.0, 12.0);
+    // 45-degree tick marks at baseline ends (would reach y=15 if mistakenly picked)
+    add_blk_line(&mut doc, -5.0, 5.0, 5.0, 15.0);
+    add_blk_line(&mut doc, 35.0, 5.0, 45.0, 15.0);
+
+    let mut dim_tick = DimensionLinear::new(Vector3::ZERO, Vector3::ZERO);
+    dim_tick.base.block_name = "*D2".to_string();
+    dim_tick.base.definition_point = Vector3::new(100.0, 110.0, 0.0);
+    dim_tick.base.insertion_point = Vector3::new(100.0, 100.0, 0.0);
+    doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim_tick))))
+        .unwrap();
+
+    // Dimension with explicit non-zero first/second points must NOT invoke *D2 fallback.
+    let mut dim_explicit =
+        DimensionLinear::new(Vector3::new(2.0, 3.0, 0.0), Vector3::new(8.0, 3.0, 0.0));
+    dim_explicit.base.block_name = "*D2".to_string();
+    doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(
+        dim_explicit,
+    ))))
+    .unwrap();
+
+    // 6. C9: DXF-style ExtendedEntityData::Proxy with graphics stored in proxy.graphics (not common.graphic_data)
+    let raw_pg = CheckedProxyGraphics {
+        records: vec![CheckedProxyGraphicRecord::Command(
+            ProxyGraphicCommand::Polyline(vec![
+                Vector3::new(1.0, 2.0, 0.0),
+                Vector3::new(5.0, 2.0, 0.0),
+            ]),
+        )],
+    }
+    .encode_checked()
+    .unwrap();
+    let proxy = ProxyEntityData {
+        proxy_id: 498,
+        class_id: 500,
+        dxf_subclass: String::new(),
+        version: 0,
+        dwg_version: 0,
+        maintenance_version: 0,
+        from_dxf: true,
+        graphics: acadrust::objects::ProxyPayload::from_bytes(&raw_pg),
+        payload: acadrust::objects::ProxyPayload::from_bytes(&[]),
+        text_payload: acadrust::objects::ProxyPayload::from_bytes(&[]),
+        object_ids: Vec::new(),
+        dxf_data: Vec::new(),
+    };
+    let proxy_ent = EntityType::Extended(Box::new(ExtendedEntity {
+        common: Default::default(),
+        data: ExtendedEntityData::Proxy(proxy),
+    }));
+    doc.add_entity(proxy_ent).unwrap();
+
+    // Export canonical envelope
+    let env = export_canonical_document(&doc, "AC1027");
+    assert_eq!(env.units, "cm");
+    assert!(env.units_explicit);
+    assert_eq!(env.header_insunits, 5);
+    assert_eq!(env.header_measurement, 1);
+    assert_eq!(env.header_lunits, 2);
+    assert_eq!(env.insbase, [100.0, 200.0, 0.0]);
+    assert_eq!(env.extmin, [-10.0, -20.0, 0.0]);
+    assert_eq!(env.extmax, [500.0, 300.0, 50.0]);
+    assert_eq!(env.ucsorg, [1.0, 2.0, 3.0]);
+
+    // Check SHX decoded text + preserved raw_value + untouched CadDocument
+    let (decoded_val, raw_val) = env
+        .drafting
+        .iter()
+        .find_map(|e| match &e.geometry {
+            CanonicalGeometry::Text {
+                value, raw_value, ..
+            } => Some((value.clone(), raw_value.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(decoded_val, "פ. אוכל");
+    assert_eq!(raw_val.as_deref(), Some("p/ tufk"));
+    let doc_raw = doc
+        .entities()
+        .find_map(|e| match e {
+            EntityType::Text(t) => Some(t.value.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(doc_raw, "p/ tufk");
+
+    // Check C4 insert spacing
+    let spacings = env
+        .drafting
+        .iter()
+        .find_map(|e| match &e.geometry {
+            CanonicalGeometry::BlockInsert {
+                column_spacing,
+                row_spacing,
+                ..
+            } => Some((*column_spacing, *row_spacing)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(spacings, (1.5, 2.5));
+
+    // Check C6 hatch normal
+    let h_norm = env
+        .drafting
+        .iter()
+        .find_map(|e| match &e.geometry {
+            CanonicalGeometry::Hatch { normal, .. } => Some(*normal),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(h_norm, [0.0, 0.0, -1.0]);
+
+    // Check C7 dimension endpoints: shifted by insertion_point (100,100) and NOT polluted by 45-deg ticks
+    let dims: Vec<_> = env
+        .drafting
+        .iter()
+        .filter_map(|e| match &e.geometry {
+            CanonicalGeometry::Dimension {
+                evaluated_p1,
+                evaluated_p2,
+                ..
+            } => Some((*evaluated_p1, *evaluated_p2)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dims.len(), 2);
+    assert_eq!(dims[0].0, Some([100.0, 100.0, 0.0]));
+    assert_eq!(dims[0].1, Some([140.0, 100.0, 0.0]));
+    assert_eq!(dims[1].0, None);
+    assert_eq!(dims[1].1, None);
+
+    // Check C9 proxy graphics extracted from ExtendedEntityData::Proxy
+    let proxy_lines = env
+        .drafting
+        .iter()
+        .find_map(|e| match &e.geometry {
+            CanonicalGeometry::UnknownOpaque { proxy_lines, .. } => Some(proxy_lines.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(proxy_lines.len(), 1);
+    assert_eq!(proxy_lines[0], [[1.0, 2.0, 0.0], [5.0, 2.0, 0.0]]);
+
+    // Check C8 report: DWG->DXF opaque entity WITH proxy graphics is Approximated, not Lost
+    let rep = build_conversion_report(
+        &doc,
+        CadFormat::Dwg,
+        DxfVersion::AC1027,
+        CadFormat::Dxf,
+        DxfVersion::AC1027,
+    );
+    assert!(
+        rep.items
+            .iter()
+            .any(|i| i.status == PreservationStatus::Approximated
+                && i.message_en.contains("graphics were preserved")),
+        "expected Approximated status for proxy with graphics: {:?}",
+        rep.items
+    );
+
+    // Check extended INSUNITS codes (7=km, 14=dm) and implicit units_explicit=false
+    doc.header.insertion_units = 7;
+    assert_eq!(export_canonical_document(&doc, "AC1027").units, "km");
+    doc.header.insertion_units = 14;
+    assert_eq!(export_canonical_document(&doc, "AC1027").units, "dm");
+    doc.header.insertion_units = 0;
+    doc.header.measurement = 1;
+    let implicit = export_canonical_document(&doc, "AC1027");
+    assert_eq!(implicit.units, "mm");
+    assert!(!implicit.units_explicit);
+}

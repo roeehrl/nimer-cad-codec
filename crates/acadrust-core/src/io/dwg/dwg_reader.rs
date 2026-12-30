@@ -1659,12 +1659,14 @@ impl<R: Read + Seek> DwgReader<R> {
 
         // MEASUREMENT is stored in the optional Template section, independently
         // of insertion units. Older files may omit the section entirely.
+        let mut template_measurement_loaded = false;
         if let Ok(template_buf) = self.get_section_buffer("AcDb:Template", &info) {
             let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page);
             match parse_template(&template_buf, dxf_version, encoding) {
                 Ok((description, measurement)) => {
                     document.header.template_description = description;
                     document.header.measurement = measurement;
+                    template_measurement_loaded = true;
                 }
                 Err(error) if failsafe => report_read_error(
                     &mut self.notifications,
@@ -1676,6 +1678,9 @@ impl<R: Read + Seek> DwgReader<R> {
                 ),
                 Err(error) => return Err(error),
             }
+        }
+        if !template_measurement_loaded && matches!(document.header.insertion_units, 4..=14) {
+            document.header.measurement = 1;
         }
         let empty_sparse_dependencies = info.is_ac18_format
             && info.section_descriptors.iter().any(|s| {

@@ -4,7 +4,7 @@
 //! annotations (text, mtext, dimensions, leaders, tables), hatches, blocks/inserts, layouts/viewports,
 //! 3D solids (raw SAT/SAB payloads), and opaque proxy entities (with bounding boxes and `"foreign"` locks).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use acadrust::entities::dimension::Dimension;
 use acadrust::entities::hatch::BoundaryEdge;
@@ -39,6 +39,22 @@ pub struct CanonicalDocumentEnvelope {
     pub schema_version: u32,
     pub engine_version: String,
     pub units: String,
+    #[serde(default)]
+    pub units_explicit: bool,
+    #[serde(default)]
+    pub header_insunits: i16,
+    #[serde(default)]
+    pub header_measurement: i16,
+    #[serde(default)]
+    pub header_lunits: i16,
+    #[serde(default)]
+    pub insbase: [f64; 3],
+    #[serde(default)]
+    pub extmin: [f64; 3],
+    #[serde(default)]
+    pub extmax: [f64; 3],
+    #[serde(default)]
+    pub ucsorg: [f64; 3],
     pub survey_offset: [f64; 3],
     pub tolerance_m: f64,
     pub layers: Vec<CanonicalLayer>,
@@ -161,6 +177,8 @@ pub struct InsertAttribute {
     pub handle: String,
     pub tag: String,
     pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_value: Option<String>,
     pub insert_point: [f64; 3],
     pub height: f64,
     pub rotation_rad: f64,
@@ -270,6 +288,8 @@ pub enum CanonicalGeometry {
     },
     Text {
         value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_value: Option<String>,
         insert_point: [f64; 3],
         alignment_point: Option<[f64; 3]>,
         height: f64,
@@ -286,6 +306,8 @@ pub enum CanonicalGeometry {
     },
     MText {
         value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_value: Option<String>,
         insert_point: [f64; 3],
         height: f64,
         rectangle_width: f64,
@@ -333,6 +355,8 @@ pub enum CanonicalGeometry {
         elevation: f64,
         pattern_angle_rad: f64,
         pattern_scale: f64,
+        #[serde(default = "default_normal")]
+        normal: [f64; 3],
         loops: Vec<HatchLoop>,
     },
     BlockInsert {
@@ -343,6 +367,10 @@ pub enum CanonicalGeometry {
         normal: [f64; 3],
         column_count: u16,
         row_count: u16,
+        #[serde(default)]
+        column_spacing: f64,
+        #[serde(default)]
+        row_spacing: f64,
         attributes: Vec<InsertAttribute>,
     },
     Viewport {
@@ -455,20 +483,55 @@ fn map_canonical_color(color: Color) -> CanonicalColor {
     }
 }
 
-fn map_units(insunits: i16, measurement: i16) -> &'static str {
+fn map_units(insunits: i16, measurement: i16) -> (&'static str, bool) {
     match insunits {
-        1 => "in",
-        2 => "ft",
-        4 => "mm",
-        5 => "cm",
-        6 => "m",
+        1 => ("in", true),
+        2 => ("ft", true),
+        4 => ("mm", true),
+        5 => ("cm", true),
+        6 => ("m", true),
+        7 => ("km", true),
+        14 => ("dm", true),
         _ => {
             if measurement == 0 {
-                "in"
+                ("in", false)
             } else {
-                "mm"
+                ("mm", false)
             }
         }
+    }
+}
+
+struct StyleFontInfo {
+    font_file: String,
+    big_font_file: String,
+    backward: bool,
+}
+
+fn decode_shx_value(
+    raw: &str,
+    style_name: &str,
+    generation_flags: u16,
+    style_fonts: &BTreeMap<String, StyleFontInfo>,
+) -> (String, Option<String>) {
+    let Some(info) = style_fonts.get(&style_name.to_ascii_lowercase()) else {
+        return (raw.to_string(), None);
+    };
+    let font = if nimer_cad_text::is_israeli_7bit_shx_font(&info.font_file) {
+        &info.font_file
+    } else if nimer_cad_text::is_israeli_7bit_shx_font(&info.big_font_file) {
+        &info.big_font_file
+    } else {
+        return (raw.to_string(), None);
+    };
+    let flags = if info.backward {
+        generation_flags | 2
+    } else {
+        generation_flags
+    };
+    match nimer_cad_text::decode_israeli_7bit_shx_text(raw, font, flags) {
+        Some(decoded) if decoded != raw => (decoded, Some(raw.to_string())),
+        _ => (raw.to_string(), None),
     }
 }
 
@@ -482,8 +545,21 @@ pub fn export_canonical_document(
     doc: &CadDocument,
     file_version_label: &str,
 ) -> CanonicalDocumentEnvelope {
-    let units = map_units(doc.header.insertion_units, doc.header.measurement).to_string();
+    let (units_str, units_explicit) = map_units(doc.header.insertion_units, doc.header.measurement);
+    let units = units_str.to_string();
     let owner_sheets = build_owner_sheet_map(doc);
+
+    let mut style_fonts: BTreeMap<String, StyleFontInfo> = BTreeMap::new();
+    for st in doc.text_styles.iter() {
+        style_fonts.insert(
+            st.name.to_ascii_lowercase(),
+            StyleFontInfo {
+                font_file: st.font_file.clone(),
+                big_font_file: st.big_font_file.clone(),
+                backward: st.flags.backward,
+            },
+        );
+    }
 
     let mut layer_id_by_name: BTreeMap<String, String> = BTreeMap::new();
     let mut layers = Vec::with_capacity(doc.layers.len());
@@ -550,16 +626,19 @@ pub fn export_canonical_document(
 
     // Pre-index entities owned by anonymous `*D` dimension blocks for O(1) lookup.
     let mut dim_block_handles: BTreeMap<String, u64> = BTreeMap::new();
+    let mut dim_block_owner_set: HashSet<u64> = HashSet::new();
     for br in doc.block_records.iter() {
         if br.name.starts_with("*D") || br.name.starts_with("*d") {
-            dim_block_handles.insert(br.name.clone(), br.handle.value());
+            let h = br.handle.value();
+            dim_block_handles.insert(br.name.clone(), h);
+            dim_block_owner_set.insert(h);
         }
     }
     let mut dim_block_entities: BTreeMap<u64, Vec<&EntityType>> = BTreeMap::new();
-    if !dim_block_handles.is_empty() {
+    if !dim_block_owner_set.is_empty() {
         for entity in doc.entities() {
             let owner = entity.common().owner_handle.value();
-            if dim_block_handles.values().any(|&h| h == owner) {
+            if dim_block_owner_set.contains(&owner) {
                 dim_block_entities.entry(owner).or_default().push(entity);
             }
         }
@@ -604,8 +683,8 @@ pub fn export_canonical_document(
             source: "import".to_string(),
         });
 
-        let extracted_proxy = common
-            .graphic_data
+        let proxy_bytes = entity.proxy_graphics_bytes();
+        let extracted_proxy = proxy_bytes
             .as_deref()
             .map(|bytes| ProxyGraphics::extract_geometry(bytes, encoding));
 
@@ -615,6 +694,7 @@ pub fn export_canonical_document(
             doc,
             &dim_block_handles,
             &dim_block_entities,
+            &style_fonts,
             extracted_proxy.as_ref(),
         );
         let (proxy_lines, proxy_polygons, proxy_triangles, proxy_texts) =
@@ -664,6 +744,14 @@ pub fn export_canonical_document(
         schema_version: 1,
         engine_version: env!("CARGO_PKG_VERSION").to_string(),
         units,
+        units_explicit,
+        header_insunits: doc.header.insertion_units,
+        header_measurement: doc.header.measurement,
+        header_lunits: doc.header.linear_unit_format,
+        insbase: v3(doc.header.model_space_insertion_base),
+        extmin: v3(doc.header.model_space_extents_min),
+        extmax: v3(doc.header.model_space_extents_max),
+        ucsorg: v3(doc.header.model_space_ucs_origin),
         survey_offset: [0.0, 0.0, 0.0],
         tolerance_m: 0.001,
         layers,
@@ -679,6 +767,7 @@ fn map_entity_geometry(
     doc: &CadDocument,
     dim_block_handles: &BTreeMap<String, u64>,
     dim_block_entities: &BTreeMap<u64, Vec<&EntityType>>,
+    style_fonts: &BTreeMap<String, StyleFontInfo>,
     extracted_proxy: Option<&acadrust::entities::proxy_graphics::ExtractedProxyGraphics>,
 ) -> CanonicalGeometry {
     match entity {
@@ -801,32 +890,45 @@ fn map_entity_geometry(
                 .collect(),
             normal: None,
         },
-        EntityType::Text(t) => CanonicalGeometry::Text {
-            value: t.value.clone(),
-            insert_point: v3(t.insertion_point),
-            alignment_point: t.alignment_point.map(v3),
-            height: t.height,
-            rotation_rad: t.rotation,
-            width_factor: t.width_factor,
-            oblique_rad: t.oblique_angle,
-            style: t.style.clone(),
-            h_align: format!("{:?}", t.horizontal_alignment),
-            v_align: format!("{:?}", t.vertical_alignment),
-            normal: v3(t.normal),
-            backward: (t.generation_flags & 2) != 0,
-        },
-        EntityType::MText(m) => CanonicalGeometry::MText {
-            value: m.value.clone(),
-            insert_point: v3(m.insertion_point),
-            height: m.height,
-            rectangle_width: m.rectangle_width,
-            rotation_rad: m.rotation,
-            style: m.style.clone(),
-            attachment_point: format!("{:?}", m.attachment_point),
-            drawing_direction: format!("{:?}", m.drawing_direction),
-            normal: v3(m.normal),
-            backward: false,
-        },
+        EntityType::Text(t) => {
+            let (value, raw_value) = decode_shx_value(
+                &t.value,
+                &t.style,
+                u16::from_ne_bytes(t.generation_flags.to_ne_bytes()),
+                style_fonts,
+            );
+            CanonicalGeometry::Text {
+                value,
+                raw_value,
+                insert_point: v3(t.insertion_point),
+                alignment_point: t.alignment_point.map(v3),
+                height: t.height,
+                rotation_rad: t.rotation,
+                width_factor: t.width_factor,
+                oblique_rad: t.oblique_angle,
+                style: t.style.clone(),
+                h_align: format!("{:?}", t.horizontal_alignment),
+                v_align: format!("{:?}", t.vertical_alignment),
+                normal: v3(t.normal),
+                backward: (t.generation_flags & 2) != 0,
+            }
+        }
+        EntityType::MText(m) => {
+            let (value, raw_value) = decode_shx_value(&m.value, &m.style, 0, style_fonts);
+            CanonicalGeometry::MText {
+                value,
+                raw_value,
+                insert_point: v3(m.insertion_point),
+                height: m.height,
+                rectangle_width: m.rectangle_width,
+                rotation_rad: m.rotation,
+                style: m.style.clone(),
+                attachment_point: format!("{:?}", m.attachment_point),
+                drawing_direction: format!("{:?}", m.drawing_direction),
+                normal: v3(m.normal),
+                backward: false,
+            }
+        }
         EntityType::Dimension(d) => {
             let base = d.base();
             let (dim_kind, first_point, second_point, rotation_rad) = match d.as_ref() {
@@ -880,13 +982,15 @@ fn map_entity_geometry(
             let is_zero = |p: Option<[f64; 3]>| {
                 p.is_none_or(|v| v[0].abs() < 1e-12 && v[1].abs() < 1e-12 && v[2].abs() < 1e-12)
             };
-            let eval = if is_zero(first_point)
-                || is_zero(second_point)
-                || dim_block_handles.contains_key(&base.block_name)
-            {
+            let eval = if is_zero(first_point) || is_zero(second_point) {
                 if let Some(&block_h) = dim_block_handles.get(&base.block_name) {
                     if let Some(ents) = dim_block_entities.get(&block_h) {
-                        extract_dim_block_endpoints(ents, base.definition_point)
+                        extract_dim_block_endpoints(
+                            ents,
+                            base.definition_point,
+                            base.insertion_point,
+                            base.insertion_rotation,
+                        )
                     } else {
                         EvaluatedDimEndpoints::default()
                     }
@@ -939,6 +1043,7 @@ fn map_entity_geometry(
             elevation: h.elevation,
             pattern_angle_rad: h.pattern_angle,
             pattern_scale: h.pattern_scale,
+            normal: v3(h.normal),
             loops: h
                 .paths
                 .iter()
@@ -989,16 +1094,24 @@ fn map_entity_geometry(
             normal: v3(ins.normal),
             column_count: ins.column_count,
             row_count: ins.row_count,
+            column_spacing: ins.column_spacing,
+            row_spacing: ins.row_spacing,
             attributes: ins
                 .attributes
                 .iter()
-                .map(|a| InsertAttribute {
-                    handle: format_handle(a.common.handle.value()),
-                    tag: a.tag.clone(),
-                    value: a.value.clone(),
-                    insert_point: v3(a.insertion_point),
-                    height: a.height,
-                    rotation_rad: a.rotation,
+                .map(|a| {
+                    let flags = u16::from_ne_bytes(a.text_generation_flags.to_ne_bytes());
+                    let (value, raw_value) =
+                        decode_shx_value(&a.value, &a.text_style, flags, style_fonts);
+                    InsertAttribute {
+                        handle: format_handle(a.common.handle.value()),
+                        tag: a.tag.clone(),
+                        value,
+                        raw_value,
+                        insert_point: v3(a.insertion_point),
+                        height: a.height,
+                        rotation_rad: a.rotation,
+                    }
                 })
                 .collect(),
         },
@@ -1230,7 +1343,33 @@ struct EvaluatedDimEndpoints {
 fn extract_dim_block_endpoints(
     entities: &[&EntityType],
     definition_point: Vector3,
+    insertion_point: Vector3,
+    insertion_rotation: f64,
 ) -> EvaluatedDimEndpoints {
+    let has_rot = insertion_rotation.is_finite() && insertion_rotation.abs() > 1e-12;
+    let (sin_r, cos_r) = if has_rot {
+        insertion_rotation.sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    let xform = |p: Vector3| -> Vector3 {
+        let rx = if has_rot {
+            p.x * cos_r - p.y * sin_r
+        } else {
+            p.x
+        };
+        let ry = if has_rot {
+            p.x * sin_r + p.y * cos_r
+        } else {
+            p.y
+        };
+        Vector3::new(
+            rx + insertion_point.x,
+            ry + insertion_point.y,
+            p.z + insertion_point.z,
+        )
+    };
+
     let mut lines: Vec<(Vector3, Vector3)> = Vec::new();
     let mut def_points: Vec<Vector3> = Vec::new();
     let mut other_points: Vec<Vector3> = Vec::new();
@@ -1238,17 +1377,20 @@ fn extract_dim_block_endpoints(
     for e in entities {
         match e {
             EntityType::Line(ln) => {
-                let d = ln.end - ln.start;
+                let s = xform(ln.start);
+                let end = xform(ln.end);
+                let d = end - s;
                 let len = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
                 if len.is_finite() && len > 1e-9 {
-                    lines.push((ln.start, ln.end));
+                    lines.push((s, end));
                 }
             }
             EntityType::Point(pt) => {
+                let loc = xform(pt.location);
                 if pt.common.layer.eq_ignore_ascii_case("defpoints") {
-                    def_points.push(pt.location);
+                    def_points.push(loc);
                 } else {
-                    other_points.push(pt.location);
+                    other_points.push(loc);
                 }
             }
             _ => {}
@@ -1339,8 +1481,9 @@ fn extract_dim_block_endpoints(
             let te = vdot(e - base_s, u);
             t_min = t_min.min(ts).min(te);
             t_max = t_max.max(ts).max(te);
-        } else if align < 0.9 {
-            // Extension line: take the endpoint farther from the dimension baseline.
+        } else if align <= 0.25 {
+            // Extension line (roughly perpendicular to dimension line; excludes 45-degree ticks):
+            // take the endpoint farther from the dimension baseline.
             let far = if ds >= de { s } else { e };
             let t = vdot(far - base_s, u);
             ext_candidates.push((t, far));

@@ -331,6 +331,21 @@ pub fn build_conversion_report(
                     };
                     if has_dxf_groups {
                         counts.kept_opaque += 1;
+                    } else if entity.proxy_graphics_bytes().is_some() {
+                        counts.approximated += 1;
+                        if items.len() < 500 {
+                            items.push(ReportItem {
+                                status: PreservationStatus::Approximated,
+                                handle: handle_str,
+                                entity_type: entity_type_label(entity),
+                                sheet,
+                                message_he: "גרפיקת התצוגה של העצם החיצוני מ־DWG נשמרה, אך הנתונים הבינאריים הגולמיים אינם נכתבים ל־DXF"
+                                    .to_string(),
+                                message_en:
+                                    "DWG foreign proxy entity graphics were preserved, while raw DWG binary class data is omitted in DXF"
+                                        .to_string(),
+                            });
+                        }
                     } else {
                         counts.lost += 1;
                         if items.len() < 500 {
