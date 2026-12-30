@@ -80,6 +80,7 @@ impl LegacyEncoding {
             Self::Oem(857) => "CP857",
             Self::Oem(860) => "CP860",
             Self::Oem(861) => "CP861",
+            Self::Oem(862) => "CP862",
             Self::Oem(863) => "CP863",
             Self::Oem(864) => "CP864",
             Self::Oem(865) => "CP865",
@@ -117,6 +118,9 @@ impl LegacyEncoding {
                     .map(|&byte| {
                         let ch = if page == 864 && byte == 0x25 {
                             Some('\u{066A}')
+                        } else if page == 862 && byte == 0x9E {
+                            // Israeli CAD SHX convention: 0x9E denotes ± for level marks.
+                            Some('\u{00B1}')
                         } else if page == 864 && matches!(byte, 0x9B..=0x9C | 0x9F)
                             || page == 869 && matches!(byte, 0x80..=0x85 | 0x87 | 0x93..=0x94)
                         {
@@ -151,6 +155,8 @@ impl LegacyEncoding {
                 Self::Oem(page) => {
                     let byte = if page == 864 && ch == '\u{066A}' {
                         Some(0x25)
+                    } else if page == 862 && ch == '\u{00B1}' {
+                        Some(0x9E)
                     } else if page == 864 && (ch == '%' || matches!(ch as u32, 0x9B..=0x9C | 0x9F))
                         || page == 869 && matches!(ch as u32, 0x80..=0x85 | 0x87 | 0x93..=0x94)
                     {
@@ -216,6 +222,7 @@ pub fn try_encoding_from_code_page(code_page: &str) -> Option<LegacyEncoding> {
         "dos857" => Some(857),
         "dos860" => Some(860),
         "dos861" => Some(861),
+        "dos862" | "ansi_862" | "cp862" | "ibm862" => Some(862),
         "dos863" => Some(863),
         "dos864" => Some(864),
         "dos865" => Some(865),
@@ -246,7 +253,8 @@ pub fn try_encoding_from_code_page(code_page: &str) -> Option<LegacyEncoding> {
         "ansi_1252" => Some(encoding_rs::WINDOWS_1252),
         "ansi_1253" => Some(encoding_rs::WINDOWS_1253),
         "ansi_1254" => Some(encoding_rs::WINDOWS_1254),
-        "ansi_1255" => Some(encoding_rs::WINDOWS_1255),
+        "ansi_1255" | "cp1255" | "windows-1255" | "windows_1255" | "hebrew" | "mac-hebrew"
+        | "machebrew" => Some(encoding_rs::WINDOWS_1255),
         "ansi_1256" => Some(encoding_rs::WINDOWS_1256),
         "ansi_1257" => Some(encoding_rs::WINDOWS_1257),
         "ansi_1258" => Some(encoding_rs::WINDOWS_1258),
@@ -259,7 +267,9 @@ pub fn try_encoding_from_code_page(code_page: &str) -> Option<LegacyEncoding> {
         "iso8859-5" | "iso_8859-5" => Some(encoding_rs::ISO_8859_5),
         "iso8859-6" | "iso_8859-6" => Some(encoding_rs::ISO_8859_6),
         "iso8859-7" | "iso_8859-7" => Some(encoding_rs::ISO_8859_7),
-        "iso8859-8" | "iso_8859-8" => Some(encoding_rs::ISO_8859_8),
+        "iso8859-8" | "iso_8859-8" | "iso-8859-8" | "iso8859_8" | "iso-8859-8-i" => {
+            Some(encoding_rs::ISO_8859_8)
+        }
         "iso8859-9" | "iso_8859-9" => Some(encoding_rs::WINDOWS_1254),
         "iso8859-10" | "iso_8859-10" => Some(encoding_rs::ISO_8859_10),
         "iso8859-13" | "iso_8859-13" => Some(encoding_rs::ISO_8859_13),
@@ -360,6 +370,7 @@ pub fn dwg_code_page_index(code_page: &str) -> u16 {
         "dos857" => 15,
         "dos860" => 16,
         "dos861" => 17,
+        "dos862" | "ansi_862" | "cp862" | "ibm862" => 34,
         "dos863" => 18,
         "dos864" => 19,
         "dos865" => 20,
@@ -376,7 +387,7 @@ pub fn dwg_code_page_index(code_page: &str) -> u16 {
         "gb2312" => 31,
         "ansi_1253" | "ansi1253" => 32,
         "ansi_1254" | "ansi1254" => 33,
-        "ansi_1255" | "ansi1255" => 34,
+        "ansi_1255" | "ansi1255" | "cp1255" | "windows-1255" | "windows_1255" | "hebrew" => 34,
         "ansi_1256" | "ansi1256" => 35,
         "ansi_1257" | "ansi1257" => 36,
         "ansi_874" => 37,
@@ -478,6 +489,7 @@ pub fn code_page_is_faithful(code_page: &str) -> bool {
             | "dos857"
             | "dos860"
             | "dos861"
+            | "dos862"
             | "dos863"
             | "dos864"
             | "dos865"

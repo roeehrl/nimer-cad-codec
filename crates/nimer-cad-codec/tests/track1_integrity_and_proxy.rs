@@ -687,3 +687,80 @@ fn header_units_insbase_hatch_normal_insert_spacing_dim_ticks_proxy_and_shx() {
     assert_eq!(implicit.units, "mm");
     assert!(!implicit.units_explicit);
 }
+
+#[test]
+fn israeli_codepages_visual_hebrew_and_unitless_cm_inference() {
+    use acadrust::io::dxf::code_page::{
+        code_page_is_faithful, dwg_code_page_index, encoding_from_code_page,
+    };
+
+    // DOS862 / CP862 exact table with Israeli CAD 0x9E -> ±
+    let dos862 = encoding_from_code_page("DOS862").expect("DOS862 encoding");
+    assert_eq!(dos862.name(), "CP862");
+    assert_eq!(dwg_code_page_index("DOS862"), 34);
+    assert!(code_page_is_faithful("DOS862"));
+    let (decoded, _, err) = dos862.decode(&[0x8E, 0x8E, 0x83, 0x20, 0x9E, b'0', b'.', b'0', b'0']);
+    assert!(!err);
+    assert_eq!(decoded.as_ref(), "ממד ±0.00");
+
+    // Hebrew code page aliases
+    assert_eq!(
+        encoding_from_code_page("CP1255").unwrap().name(),
+        "windows-1255"
+    );
+    assert_eq!(
+        encoding_from_code_page("ISO-8859-8").unwrap().name(),
+        "ISO-8859-8"
+    );
+
+    // Visual-order Hebrew & double-apostrophe normalization + unitless Israeli cm inference
+    let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+    doc.header.insertion_units = 0;
+    doc.header.measurement = 1;
+    doc.header.code_page = "DOS862".to_string();
+
+    let mut style = acadrust::tables::TextStyle::new("HEB");
+    style.font_file = "hebtxt.shx".to_string();
+    doc.text_styles.add(style).unwrap();
+
+    // Building-scale walls in centimetres (400 cm x 300 cm room)
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        0.0, 0.0, 0.0, 400.0, 0.0, 0.0,
+    )))
+    .unwrap();
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        400.0, 0.0, 0.0, 400.0, 300.0, 0.0,
+    )))
+    .unwrap();
+    let mut t = Text::new();
+    t.value = "ד''ממ".to_string();
+    t.insertion_point = Vector3::new(150.0, 150.0, 0.0);
+    t.height = 20.0;
+    t.style = "HEB".to_string();
+    doc.add_entity(EntityType::Text(t)).unwrap();
+
+    let mut t2 = Text::new();
+    t2.value = "בוטר רדח".to_string();
+    t2.insertion_point = Vector3::new(150.0, 220.0, 0.0);
+    t2.height = 20.0;
+    t2.style = "HEB".to_string();
+    doc.add_entity(EntityType::Text(t2)).unwrap();
+
+    let env = export_canonical_document(&doc, "AC1027");
+    assert_eq!(env.units, "cm");
+    assert!(!env.units_explicit);
+
+    let texts: Vec<String> = env
+        .drafting
+        .iter()
+        .filter_map(|e| match &e.geometry {
+            CanonicalGeometry::Text { value, .. } => Some(value.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.contains(&"ממ\"ד".to_string()), "got texts: {texts:?}");
+    assert!(
+        texts.contains(&"חדר רטוב".to_string()),
+        "got texts: {texts:?}"
+    );
+}

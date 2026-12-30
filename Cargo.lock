@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acadrust-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bitflags",
  "byteorder",
@@ -374,7 +374,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nimer-cad-codec"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "acadrust-core",
  "base64",
@@ -387,8 +387,8 @@ dependencies = [
 
 [[package]]
 name = "nimer-cad-text"
-version = "0.3.1"
-source = "git+https://github.com/roeehrl/nimer-cad-text?tag=v0.3.1#9e7182c1106eeba39c1d93e8debdcb7ecb222a69"
+version = "0.3.2"
+source = "git+https://github.com/roeehrl/nimer-cad-text?tag=v0.3.2#8697ec69eec966ae219b0cae6c855df5ba9b73c2"
 dependencies = [
  "serde",
  "serde_json",

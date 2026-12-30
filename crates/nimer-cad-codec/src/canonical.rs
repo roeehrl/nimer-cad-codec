@@ -508,31 +508,163 @@ struct StyleFontInfo {
     backward: bool,
 }
 
-fn decode_shx_value(
+fn decode_israeli_symbol_name(raw: &str, code_page: &str) -> String {
+    if raw.is_empty() || raw.is_ascii() {
+        return raw.to_string();
+    }
+    let from_dos862 = code_page.to_ascii_lowercase().contains("862");
+    let ctx = nimer_cad_text::HebrewStyleContext {
+        from_dos862,
+        ..Default::default()
+    };
+    let res = nimer_cad_text::normalize_israeli_cad_text(raw, &ctx);
+    if !res.logical_text.is_empty() {
+        res.logical_text
+    } else {
+        raw.to_string()
+    }
+}
+
+fn decode_israeli_entity_text(
     raw: &str,
     style_name: &str,
     generation_flags: u16,
+    code_page: &str,
     style_fonts: &BTreeMap<String, StyleFontInfo>,
 ) -> (String, Option<String>) {
-    let Some(info) = style_fonts.get(&style_name.to_ascii_lowercase()) else {
-        return (raw.to_string(), None);
-    };
-    let font = if nimer_cad_text::is_israeli_7bit_shx_font(&info.font_file) {
-        &info.font_file
-    } else if nimer_cad_text::is_israeli_7bit_shx_font(&info.big_font_file) {
-        &info.big_font_file
-    } else {
-        return (raw.to_string(), None);
-    };
-    let flags = if info.backward {
-        generation_flags | 2
-    } else {
-        generation_flags
-    };
-    match nimer_cad_text::decode_israeli_7bit_shx_text(raw, font, flags) {
-        Some(decoded) if decoded != raw => (decoded, Some(raw.to_string())),
-        _ => (raw.to_string(), None),
+    if raw.is_empty() {
+        return (String::new(), None);
     }
+    let info = style_fonts.get(&style_name.to_ascii_lowercase());
+    let mut font_name: Option<String> = None;
+    let mut backward = (generation_flags & 2) != 0;
+    if let Some(st) = info {
+        backward |= st.backward;
+        let shx_font = if nimer_cad_text::is_israeli_7bit_shx_font(&st.font_file) {
+            Some(&st.font_file)
+        } else if nimer_cad_text::is_israeli_7bit_shx_font(&st.big_font_file) {
+            Some(&st.big_font_file)
+        } else {
+            None
+        };
+        if let Some(font) = shx_font {
+            font_name = Some(font.clone());
+            let flags = if backward {
+                generation_flags | 2
+            } else {
+                generation_flags
+            };
+            if let Some(decoded) = nimer_cad_text::decode_israeli_7bit_shx_text(raw, font, flags) {
+                let normalized = nimer_cad_text::normalize_hebrew_label(&decoded);
+                if normalized != raw {
+                    return (normalized, Some(raw.to_string()));
+                }
+            }
+        } else if !st.font_file.is_empty() {
+            font_name = Some(st.font_file.clone());
+        }
+    }
+
+    let from_dos862 = code_page.to_ascii_lowercase().contains("862");
+    let ctx = nimer_cad_text::HebrewStyleContext {
+        font_name,
+        style_name: (!style_name.is_empty()).then(|| style_name.to_string()),
+        backward_flag: backward,
+        from_dos862,
+    };
+    let res = nimer_cad_text::normalize_israeli_cad_text(raw, &ctx);
+    if res.logical_text != raw {
+        (res.logical_text, Some(raw.to_string()))
+    } else {
+        (raw.to_string(), None)
+    }
+}
+
+/// Infer metric drawing units (`"cm"`, `"m"`, `"mm"`) when `$INSUNITS` is unset (`0`)
+/// and `$MEASUREMENT != 0`, using building extents, text heights, and door-arc radii.
+/// Falls back to `"mm"` when insufficient building-scale evidence is present.
+fn infer_unitless_metric_units(doc: &CadDocument) -> &'static str {
+    let mut text_heights: Vec<f64> = Vec::new();
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut geom_count = 0usize;
+    let mut door_arcs: Vec<f64> = Vec::new();
+
+    for entity in doc.entities() {
+        let bb = entity.bounding_box();
+        if bb.min.x.is_finite()
+            && bb.min.y.is_finite()
+            && bb.max.x.is_finite()
+            && bb.max.y.is_finite()
+        {
+            min_x = min_x.min(bb.min.x);
+            min_y = min_y.min(bb.min.y);
+            max_x = max_x.max(bb.max.x);
+            max_y = max_y.max(bb.max.y);
+        }
+        match entity {
+            EntityType::Text(t) if t.height.is_finite() && t.height > 0.0 => {
+                text_heights.push(t.height);
+            }
+            EntityType::MText(m) if m.height.is_finite() && m.height > 0.0 => {
+                text_heights.push(m.height);
+            }
+            EntityType::Arc(a) if a.radius.is_finite() && a.radius > 0.0 => {
+                let sweep = (a.end_angle - a.start_angle).rem_euclid(std::f64::consts::TAU);
+                if (1.2..=1.95).contains(&sweep) {
+                    door_arcs.push(a.radius);
+                }
+                geom_count += 1;
+            }
+            EntityType::Line(_)
+            | EntityType::LwPolyline(_)
+            | EntityType::Polyline2D(_)
+            | EntityType::Polyline(_) => {
+                geom_count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    if geom_count == 0 && text_heights.is_empty() {
+        return "mm";
+    }
+    let span = (max_x - min_x).max(max_y - min_y);
+    if !span.is_finite() || span <= 0.0 {
+        return "mm";
+    }
+
+    let med_text = if !text_heights.is_empty() {
+        text_heights.sort_by(|a, b| a.total_cmp(b));
+        Some(text_heights[text_heights.len() / 2])
+    } else {
+        None
+    };
+
+    let arc_in_range = |lo: f64, hi: f64| door_arcs.iter().any(|&r| (lo..=hi).contains(&r));
+
+    // Explicit Israeli architectural cm convention: room/building spans 250..20_000,
+    // text heights ~8..50 cm, door arcs ~65..115 cm.
+    if (250.0..=25_000.0).contains(&span)
+        && (med_text.is_some_and(|h| (6.0..=60.0).contains(&h)) || arc_in_range(60.0, 120.0))
+    {
+        return "cm";
+    }
+    // Metres: spans 3..250, text heights ~0.08..0.60 m, door arcs ~0.60..1.20 m.
+    if (3.0..=300.0).contains(&span)
+        && (med_text.is_some_and(|h| (0.06..=0.65).contains(&h)) || arc_in_range(0.60, 1.25))
+    {
+        return "m";
+    }
+    // Millimetres: spans 3000..250_000, text heights ~80..600 mm, door arcs ~600..1200 mm.
+    if (3_000.0..=300_000.0).contains(&span)
+        && (med_text.is_some_and(|h| (60.0..=650.0).contains(&h)) || arc_in_range(600.0, 1_250.0))
+    {
+        return "mm";
+    }
+    "mm"
 }
 
 /// Deterministic UUID-shaped identifier for a drawing handle (`00000000-0000-4000-8000-<12-hex>`).
@@ -545,8 +677,15 @@ pub fn export_canonical_document(
     doc: &CadDocument,
     file_version_label: &str,
 ) -> CanonicalDocumentEnvelope {
-    let (units_str, units_explicit) = map_units(doc.header.insertion_units, doc.header.measurement);
+    let (mapped_units, units_explicit) =
+        map_units(doc.header.insertion_units, doc.header.measurement);
+    let units_str = if !units_explicit && doc.header.measurement != 0 {
+        infer_unitless_metric_units(doc)
+    } else {
+        mapped_units
+    };
     let units = units_str.to_string();
+    let code_page = doc.header.code_page.as_str();
     let owner_sheets = build_owner_sheet_map(doc);
 
     let mut style_fonts: BTreeMap<String, StyleFontInfo> = BTreeMap::new();
@@ -574,7 +713,7 @@ pub fn export_canonical_document(
         layers.push(CanonicalLayer {
             id,
             handle: format_handle(layer.handle.value()),
-            name: layer.name.clone(),
+            name: decode_israeli_symbol_name(&layer.name, code_page),
             color_rgba: rgba,
             color_aci: aci,
             line_weight_mm: layer.line_weight.millimeters(),
@@ -591,7 +730,7 @@ pub fn export_canonical_document(
         .iter()
         .map(|br| CanonicalBlockDef {
             handle: format_handle(br.handle.value()),
-            name: br.name.clone(),
+            name: decode_israeli_symbol_name(&br.name, code_page),
             base_point: v3(br.base_point),
             is_anonymous: br.flags.anonymous,
             is_xref: br.flags.is_xref || br.flags.is_xref_overlay,
@@ -606,7 +745,7 @@ pub fn export_canonical_document(
         .filter_map(|obj| match obj {
             ObjectType::Layout(l) => Some(CanonicalLayout {
                 handle: format_handle(l.handle.value()),
-                name: l.name.clone(),
+                name: decode_israeli_symbol_name(&l.name, code_page),
                 block_handle: format_handle(l.block_record.value()),
                 tab_order: l.tab_order,
                 paper_size: l.paper_size.clone(),
@@ -701,7 +840,7 @@ pub fn export_canonical_document(
             if matches!(geometry, CanonicalGeometry::UnknownOpaque { .. }) {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new())
             } else if let Some(pg) = extracted_proxy {
-                let parts = split_proxy_geometry(Some(&pg));
+                let parts = split_proxy_geometry(Some(&pg), code_page);
                 (parts.lines, parts.polygons, parts.triangles, parts.texts)
             } else {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new())
@@ -719,7 +858,7 @@ pub fn export_canonical_document(
             entity_type,
             sheet: sheet.clone(),
             layer_id,
-            layer_name: common.layer.clone(),
+            layer_name: decode_israeli_symbol_name(&common.layer, code_page),
             color: map_canonical_color(common.color),
             linetype,
             line_weight_mm: common.line_weight.millimeters(),
@@ -770,6 +909,7 @@ fn map_entity_geometry(
     style_fonts: &BTreeMap<String, StyleFontInfo>,
     extracted_proxy: Option<&acadrust::entities::proxy_graphics::ExtractedProxyGraphics>,
 ) -> CanonicalGeometry {
+    let code_page = doc.header.code_page.as_str();
     match entity {
         EntityType::Point(p) => CanonicalGeometry::Point {
             location: v3(p.location),
@@ -891,10 +1031,11 @@ fn map_entity_geometry(
             normal: None,
         },
         EntityType::Text(t) => {
-            let (value, raw_value) = decode_shx_value(
+            let (value, raw_value) = decode_israeli_entity_text(
                 &t.value,
                 &t.style,
                 u16::from_ne_bytes(t.generation_flags.to_ne_bytes()),
+                code_page,
                 style_fonts,
             );
             CanonicalGeometry::Text {
@@ -914,7 +1055,8 @@ fn map_entity_geometry(
             }
         }
         EntityType::MText(m) => {
-            let (value, raw_value) = decode_shx_value(&m.value, &m.style, 0, style_fonts);
+            let (value, raw_value) =
+                decode_israeli_entity_text(&m.value, &m.style, 0, code_page, style_fonts);
             CanonicalGeometry::MText {
                 value,
                 raw_value,
@@ -1004,7 +1146,7 @@ fn map_entity_geometry(
                 dim_kind: dim_kind.to_string(),
                 block_name: base.block_name.clone(),
                 style_name: base.style_name.clone(),
-                text: base.text.clone(),
+                text: decode_israeli_symbol_name(&base.text, code_page),
                 actual_measurement: base.actual_measurement,
                 definition_point: v3(base.definition_point),
                 text_middle_point: v3(base.text_middle_point),
@@ -1101,11 +1243,16 @@ fn map_entity_geometry(
                 .iter()
                 .map(|a| {
                     let flags = u16::from_ne_bytes(a.text_generation_flags.to_ne_bytes());
-                    let (value, raw_value) =
-                        decode_shx_value(&a.value, &a.text_style, flags, style_fonts);
+                    let (value, raw_value) = decode_israeli_entity_text(
+                        &a.value,
+                        &a.text_style,
+                        flags,
+                        code_page,
+                        style_fonts,
+                    );
                     InsertAttribute {
                         handle: format_handle(a.common.handle.value()),
-                        tag: a.tag.clone(),
+                        tag: decode_israeli_symbol_name(&a.tag, code_page),
                         value,
                         raw_value,
                         insert_point: v3(a.insertion_point),
@@ -1181,7 +1328,7 @@ fn map_entity_geometry(
             faces: m.faces.iter().map(|f| f.vertices.clone()).collect(),
         },
         EntityType::Unknown(u) => {
-            let parts = split_proxy_geometry(extracted_proxy);
+            let parts = split_proxy_geometry(extracted_proxy, code_page);
             CanonicalGeometry::UnknownOpaque {
                 dxf_name: if u.dxf_name.is_empty() {
                     "ACAD_PROXY_ENTITY".to_string()
@@ -1198,7 +1345,7 @@ fn map_entity_geometry(
             }
         }
         EntityType::Extended(ext) => {
-            let parts = split_proxy_geometry(extracted_proxy);
+            let parts = split_proxy_geometry(extracted_proxy, code_page);
             CanonicalGeometry::UnknownOpaque {
                 dxf_name: {
                     let n = ext.class_name();
@@ -1257,6 +1404,7 @@ struct ProxyGeometryParts {
 
 fn split_proxy_geometry(
     pg: Option<&acadrust::entities::proxy_graphics::ExtractedProxyGraphics>,
+    code_page: &str,
 ) -> ProxyGeometryParts {
     match pg {
         Some(extracted) => ProxyGeometryParts {
@@ -1267,7 +1415,7 @@ fn split_proxy_geometry(
                 .texts
                 .iter()
                 .map(|t| CanonicalProxyText {
-                    text: t.text.clone(),
+                    text: decode_israeli_symbol_name(&t.text, code_page),
                     position: t.position,
                     height: t.height,
                     rotation_rad: t.rotation_rad,
